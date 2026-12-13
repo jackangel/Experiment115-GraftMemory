@@ -153,14 +153,32 @@ class CppShelfGraftEngine:
 
     def _split_virtual_context(self, tokens: List[int], use_shelf_bank: bool):
         total_len = len(tokens)
-        # Always leave headroom in n_ctx for generation so llama.cpp never raises
-        # ValueError: Requested tokens >= n_ctx
-        max_keep = max(512, self.max_active_tokens - 2048)
+        # Reserve generous generation headroom (at least 8192 tokens on 32k+ ctx)
+        # so thinking + full-file tool calls never get truncated at n_ctx.
+        headroom = min(8192, max(2048, self.max_active_tokens // 4))
+        max_keep = max(512, self.max_active_tokens - headroom)
         if total_len <= max_keep:
             return tokens, None, total_len, 0
-        overflow_len = total_len - max_keep
-        overflow_ids = tokens[:overflow_len]
-        active_ids = tokens[-max_keep:]
+
+        # Pin the leading system prompt (including <tools> schema) so it is NEVER
+        # spilled out of the active KV cache on long multi-day harness runs.
+        sys_end = 0
+        im_end_toks = self.llm.tokenize(b"<|im_end|>", add_bos=False, special=True)
+        if im_end_toks:
+            im_end_id = int(im_end_toks[0])
+            search_limit = min(len(tokens), max_keep // 3, 6144)
+            for idx in range(search_limit):
+                if int(tokens[idx]) == im_end_id:
+                    sys_end = idx + 1
+                    break
+        pinned_sys = tokens[:sys_end]
+        tail_keep = max(512, max_keep - len(pinned_sys))
+        overflow_len = max(0, (total_len - sys_end) - tail_keep)
+        if overflow_len == 0:
+            return tokens, None, total_len, 0
+        overflow_ids = tokens[sys_end : sys_end + overflow_len]
+        tail_ids = tokens[total_len - tail_keep :]
+        active_ids = pinned_sys + tail_ids
         if not use_shelf_bank:
             return active_ids, None, total_len, overflow_len
 
@@ -230,10 +248,10 @@ class CppShelfGraftEngine:
                     add_bos=False,
                     special=True,
                 )
-                room = max(256, max_keep - len(recall_hdr))
-                trimmed = active_ids[-room:]
+                room = max(256, tail_keep - len(recall_hdr))
+                trimmed = tail_ids[-room:]
                 tail_split = min(128, len(trimmed))
-                active_ids = trimmed[:-tail_split] + recall_hdr + trimmed[-tail_split:]
+                active_ids = pinned_sys + trimmed[:-tail_split] + recall_hdr + trimmed[-tail_split:]
         except Exception as exc:
             print(f"[!] Virtual context recall error: {exc}", flush=True)
         return active_ids, ctx, total_len, overflow_len
@@ -254,6 +272,10 @@ class CppShelfGraftEngine:
         """
         state = {"cand_flat": None, "sim_weight": 0.0, "step": 0, "top_sim": 0.0}
         escape_toks = self.llm.tokenize(b"\n</think>", add_bos=False, special=True)
+        protected_ids = {self.llm.token_eos(), self.llm.token_bos()}
+        for sp_tok in (b"<|im_end|>", b"<|im_start|>", b"<think>", b"</think>", b"<tool_call>", b"</tool_call>"):
+            for tid in self.llm.tokenize(sp_tok, add_bos=False, special=True):
+                protected_ids.add(int(tid))
         loop_breaker = LoopBreaker(
             prompt_len=len(prompt_tokens),
             ngram_size=self.args.loop_ngram_size,
@@ -299,11 +321,11 @@ class CppShelfGraftEngine:
 
             if state.get("pos_tids"):
                 for tid in state["pos_tids"]:
-                    if 0 < tid < len(scores):
+                    if 0 < tid < len(scores) and tid not in protected_ids:
                         scores[tid] += 0.5
             if state.get("neg_tids"):
                 for tid in state["neg_tids"]:
-                    if 0 < tid < len(scores):
+                    if 0 < tid < len(scores) and tid not in protected_ids:
                         scores[tid] -= 0.5
 
             # Exact 2-gram / 3-gram continuation copy bias from retrieved shelf tokens
@@ -314,7 +336,7 @@ class CppShelfGraftEngine:
                 for j in range(1, len(cand) - 1):
                     if cand[j] == t_prev1 and cand[j - 1] == t_prev2:
                         nxt = int(cand[j + 1])
-                        if 0 < nxt < len(scores):
+                        if 0 < nxt < len(scores) and nxt not in protected_ids:
                             scores[nxt] += bonus
 
             if loop_breaker is not None:
@@ -372,6 +394,11 @@ class CppShelfGraftEngine:
                 "<parameter=example_parameter_1>\n"
                 "value_1\n"
                 "</parameter>\n"
+                "<parameter=example_parameter_2>\n"
+                "This is the value for the second parameter\n"
+                "that can span\n"
+                "multiple lines\n"
+                "</parameter>\n"
                 "</function>\n"
                 "</tool_call>"
             )
@@ -395,10 +422,22 @@ class CppShelfGraftEngine:
                 parts.append(f"<|im_start|>system\n{sys_txt}<|im_end|>")
                 i += 1
             elif role == "assistant":
+                reasoning_content = m.get("reasoning_content")
+                if not isinstance(reasoning_content, str):
+                    reasoning_content = ""
+                    if "</think>" in content:
+                        reasoning_content = content.split("</think>", 1)[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
+                        content = content.split("</think>", 1)[1].strip()
+                content_clean = content.strip()
+                reasoning_clean = reasoning_content.strip()
                 tcs = m.get("tool_calls") or []
                 tc_xml = "\n".join(self._format_tool_call_xml(tc) for tc in tcs)
-                body = f"{content}\n{tc_xml}".strip() if (content and tc_xml) else (tc_xml or content)
-                parts.append(f"<|im_start|>assistant\n{body}<|im_end|>")
+                if content_clean and tc_xml:
+                    visible = f"{content_clean}\n\n{tc_xml}"
+                else:
+                    visible = tc_xml or content_clean
+                think_hdr = f"<think>\n{reasoning_clean}\n</think>\n\n"
+                parts.append(f"<|im_start|>assistant\n{think_hdr}{visible}<|im_end|>")
                 i += 1
             elif role == "tool":
                 tool_resps = []
@@ -412,9 +451,9 @@ class CppShelfGraftEngine:
                 i += 1
 
         if skip_thinking:
-            parts.append("<|im_start|>assistant\n<think>\n</think>\n\n")
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
         else:
-            parts.append("<|im_start|>assistant\n")
+            parts.append("<|im_start|>assistant\n<think>\n")
         return "\n".join(parts)
 
     @staticmethod
@@ -485,7 +524,14 @@ class CppShelfGraftEngine:
         return text, "stop"
 
     def _consolidate_text(self, text: str) -> int:
-        toks = self.llm.tokenize(text.encode("utf-8", errors="ignore"), add_bos=False)
+        # Strip chat-template control tags so boundary tokens never enter shelf_bank
+        cleaned = (
+            text.replace("<|im_start|>", "")
+            .replace("<|im_end|>", "")
+            .replace("<think>", "")
+            .replace("</think>", "")
+        )
+        toks = self.llm.tokenize(cleaned.encode("utf-8", errors="ignore"), add_bos=False)
         if len(toks) < self.shelf_bank.chunk_size:
             return 0
         return self.shelf_bank.ingest_tokens(toks, overwrite_oldest=True)
@@ -604,62 +650,83 @@ class CppShelfGraftEngine:
             acc = ""
             comp_toks = 0
             finish_reason = "stop"
+            in_think = prompt.endswith("<think>\n")
+            if in_think:
+                yield "<think>\n"
             in_tool_call = False
             pending = ""
-            if spill_ctx is not None:
-                try:
-                    for chunk in _iter():
-                        piece = chunk["choices"][0]["text"]
-                        if piece:
-                            acc += piece
-                            comp_toks += 1
-                            if not in_tool_call:
-                                pending += piece
-                                if "<tool_call>" in pending:
-                                    before, _ = pending.split("<tool_call>", 1)
-                                    if before:
-                                        yield before
-                                    pending = ""
-                                    in_tool_call = True
-                                elif "<" not in pending[-12:]:
-                                    yield pending
-                                    pending = ""
-                        if chunk["choices"][0].get("finish_reason"):
-                            finish_reason = chunk["choices"][0]["finish_reason"]
-                finally:
-                    spill_ctx.__exit__(None, None, None)
-            else:
+            tool_buf = ""
+
+            def _consume_piece(piece: str):
+                nonlocal in_think, in_tool_call, pending, tool_buf
+                out_chunks: List[str] = []
+                if in_think:
+                    pending += piece
+                    if "</think>" in pending:
+                        think_part, after_think = pending.split("</think>", 1)
+                        out_chunks.append(think_part + "</think>")
+                        in_think = False
+                        pending = ""
+                        if after_think:
+                            out_chunks.extend(_consume_piece(after_think))
+                    elif "<" not in pending[-10:]:
+                        out_chunks.append(pending)
+                        pending = ""
+                    return out_chunks
+
+                if in_tool_call:
+                    tool_buf += piece
+                    if "</tool_call>" in tool_buf:
+                        _, after_tc = tool_buf.split("</tool_call>", 1)
+                        in_tool_call = False
+                        tool_buf = ""
+                        if after_tc:
+                            out_chunks.extend(_consume_piece(after_tc))
+                    return out_chunks
+
+                pending += piece
+                if "<tool_call>" in pending:
+                    before, after_tc_open = pending.split("<tool_call>", 1)
+                    if before:
+                        out_chunks.append(before)
+                    pending = ""
+                    in_tool_call = True
+                    tool_buf = after_tc_open
+                    if "</tool_call>" in tool_buf:
+                        _, after_tc = tool_buf.split("</tool_call>", 1)
+                        in_tool_call = False
+                        tool_buf = ""
+                        if after_tc:
+                            out_chunks.extend(_consume_piece(after_tc))
+                elif "<" not in pending[-12:]:
+                    out_chunks.append(pending)
+                    pending = ""
+                return out_chunks
+
+            try:
                 for chunk in _iter():
                     piece = chunk["choices"][0]["text"]
                     if piece:
                         acc += piece
                         comp_toks += 1
-                        if not in_tool_call:
-                            pending += piece
-                            if "<tool_call>" in pending:
-                                before, _ = pending.split("<tool_call>", 1)
-                                if before:
-                                    yield before
-                                pending = ""
-                                in_tool_call = True
-                            elif "<" not in pending[-12:]:
-                                yield pending
-                                pending = ""
+                        for c_out in _consume_piece(piece):
+                            yield c_out
                     if chunk["choices"][0].get("finish_reason"):
                         finish_reason = chunk["choices"][0]["finish_reason"]
+            finally:
+                if spill_ctx is not None:
+                    spill_ctx.__exit__(None, None, None)
 
-            if pending and not in_tool_call:
+            if pending:
                 yield pending
 
             _, tool_calls = self._parse_tool_calls(acc)
             if tool_calls:
                 finish_reason = "tool_calls"
                 print(f"[TOOL_CALL stream] {tool_calls}", flush=True)
-            elif in_tool_call and "<tool_call>" in acc:
+            elif in_tool_call and tool_buf:
                 # Unclosed/malformed <tool_call> — flush it to client instead of silently dropping
-                _, remainder = acc.split("<tool_call>", 1)
-                if remainder:
-                    yield "<tool_call>" + remainder
+                yield "<tool_call>" + tool_buf
 
             if sess is not None:
                 sess["last_text"] = f"{prompt}\n{acc}"
