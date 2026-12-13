@@ -225,6 +225,7 @@ All numbers below are from controlled, multi-seed runs (`shelf_graft/benchmark_s
 | `chat_continuous.py` | Interactive continuous-learning CLI with `/ingest`, `/verify`, `/reset_thought`, `/save` |
 | `serve.py` | PyTorch HuggingFace OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/memory/*`) |
 | `serve_cpp.py` | High-speed `llama.cpp` C++/CUDA GGUF server with live hidden-state graft (`36+ tok/s`) |
+| `loop_breaker.py` | Online periodic-cycle & n-gram repetition breaker (`LoopBreaker`) for decode-time loop recovery |
 | `eval_graft.py` | Backbone preservation, ephemeral shelf, and surprisal-write verification |
 | `eval_reasoning.py` | Phase 1 (working memory) & Phase 2 (`ReasoningBank`) verification |
 | `test_4m_and_reasoning.py` | Full 4.096M-token haystack + Phase 1/2 end-to-end benchmark |

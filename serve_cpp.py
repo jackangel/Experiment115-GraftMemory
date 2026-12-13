@@ -32,6 +32,7 @@ if _PARENT_DIR not in sys.path:
     sys.path.insert(0, _PARENT_DIR)
 
 from external_shelf_store import ExternalShelfBank, compute_chunk_landmarks
+from loop_breaker import LoopBreaker
 from reasoning_bank import ReasoningBank
 from symbolic_memory import SymbolicWorkingMemory
 
@@ -252,6 +253,14 @@ class CppShelfGraftEngine:
              shelves when high-confidence lexical matches occur.
         """
         state = {"cand_flat": None, "sim_weight": 0.0, "step": 0, "top_sim": 0.0}
+        escape_toks = self.llm.tokenize(b"\n.</think>", add_bos=False, special=True)
+        loop_breaker = LoopBreaker(
+            prompt_len=len(prompt_tokens),
+            ngram_size=self.args.loop_ngram_size,
+            max_period=self.args.loop_max_period,
+            escape_token_ids=escape_toks,
+            eos_token_id=self.llm.token_eos(),
+        ) if self.args.loop_breaker else None
 
         if use_shelf_bank and self.shelf_bank.num_shelves > 0 and len(prompt_tokens) > 0:
             # Use up to chunk_size tokens from the tail of the user query (skipping trailing assistant/think boilerplate)
@@ -307,6 +316,9 @@ class CppShelfGraftEngine:
                         nxt = int(cand[j + 1])
                         if 0 < nxt < len(scores):
                             scores[nxt] += bonus
+
+            if loop_breaker is not None:
+                scores = loop_breaker.process_numpy(input_ids, scores)
 
             state["step"] += 1
             return scores
@@ -512,6 +524,7 @@ class CppShelfGraftEngine:
                     max_tokens=max_tokens,
                     temperature=temperature,
                     top_p=top_p,
+                    repeat_penalty=self.args.repeat_penalty,
                     stop=stops,
                     logits_processor=llama_cpp.LogitsProcessorList([lp]),
                 )
@@ -582,6 +595,7 @@ class CppShelfGraftEngine:
                     max_tokens=max_tokens,
                     temperature=temperature,
                     top_p=top_p,
+                    repeat_penalty=self.args.repeat_penalty,
                     stop=stops,
                     logits_processor=llama_cpp.LogitsProcessorList([lp]),
                     stream=True,
@@ -1038,6 +1052,10 @@ def main():
     parser.add_argument("--use_copy_bias", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--auto_consolidate", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip_thinking", action=argparse.BooleanOptionalAction, default=False, help="Skip <think> monologue by default unless enable_thinking=true")
+    parser.add_argument("--loop_breaker", action=argparse.BooleanOptionalAction, default=True, help="Enable online cycle & n-gram LoopBreaker (default: True)")
+    parser.add_argument("--loop_ngram_size", type=int, default=8, help="N-gram repeat ban window size for LoopBreaker")
+    parser.add_argument("--loop_max_period", type=int, default=24, help="Max periodic cycle length (tokens) detected by LoopBreaker")
+    parser.add_argument("--repeat_penalty", type=float, default=1.08, help="Mild llama.cpp repeat penalty")
     parser.add_argument("--default_max_tokens", type=int, default=2_000_000, help="Default max_tokens when omitted by client (default: 2000000)")
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
