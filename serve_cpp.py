@@ -270,8 +270,22 @@ class CppShelfGraftEngine:
           3. Applies lightweight n-gram / continuation copy bias from retrieved
              shelves when high-confidence lexical matches occur.
         """
-        state = {"cand_flat": None, "sim_weight": 0.0, "step": 0, "top_sim": 0.0}
-        escape_toks = self.llm.tokenize(b"\n</think>", add_bos=False, special=True)
+        state = {
+            "cand_flat": None,
+            "sim_weight": 0.0,
+            "step": 0,
+            "top_sim": 0.0,
+            "in_think": False,
+            "think_steps": 0,
+        }
+        think_open_toks = self.llm.tokenize(b"<think>", add_bos=False, special=True)
+        think_close_toks = self.llm.tokenize(b"</think>", add_bos=False, special=True)
+        think_open_id = int(think_open_toks[0]) if think_open_toks else None
+        think_close_id = int(think_close_toks[0]) if think_close_toks else None
+        if think_open_id is not None and think_open_id in prompt_tokens[-6:]:
+            if think_close_id is None or think_close_id not in prompt_tokens[-6:]:
+                state["in_think"] = True
+
         protected_ids = {self.llm.token_eos(), self.llm.token_bos()}
         for sp_tok in (b"<|im_end|>", b"<|im_start|>", b"<think>", b"</think>", b"<tool_call>", b"</tool_call>"):
             for tid in self.llm.tokenize(sp_tok, add_bos=False, special=True):
@@ -280,7 +294,7 @@ class CppShelfGraftEngine:
             prompt_len=len(prompt_tokens),
             ngram_size=self.args.loop_ngram_size,
             max_period=self.args.loop_max_period,
-            escape_token_ids=escape_toks,
+            escape_token_ids=None,  # Handled in _processor only while state["in_think"] is True
             eos_token_id=None,  # Never force premature EOS during long code/tool generation
         ) if self.args.loop_breaker else None
 
@@ -340,7 +354,33 @@ class CppShelfGraftEngine:
                             scores[nxt] += bonus
 
             if loop_breaker is not None:
+                prev_breaks = loop_breaker.breaks_triggered
                 scores = loop_breaker.process_numpy(input_ids, scores)
+                if (
+                    state["in_think"]
+                    and think_close_id is not None
+                    and loop_breaker.breaks_triggered > prev_breaks
+                    and 0 < think_close_id < len(scores)
+                ):
+                    scores[think_close_id] = float(np.max(scores)) + 50.0
+
+            if state["step"] > 0 and len(input_ids) > 0:
+                last_tok = int(input_ids[-1])
+                if think_open_id is not None and last_tok == think_open_id:
+                    state["in_think"] = True
+                    state["think_steps"] = 0
+                elif think_close_id is not None and last_tok == think_close_id:
+                    state["in_think"] = False
+
+            if state["in_think"]:
+                state["think_steps"] += 1
+                if (
+                    self.args.max_think_tokens > 0
+                    and state["think_steps"] >= self.args.max_think_tokens
+                    and think_close_id is not None
+                    and 0 < think_close_id < len(scores)
+                ):
+                    scores[think_close_id] = float(np.max(scores)) + 50.0
 
             state["step"] += 1
             return scores
@@ -428,6 +468,10 @@ class CppShelfGraftEngine:
                     if "</think>" in content:
                         reasoning_content = content.split("</think>", 1)[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
                         content = content.split("</think>", 1)[1].strip()
+                    elif "<think>" in content:
+                        before_t, after_t = content.split("<think>", 1)
+                        reasoning_content = after_t.lstrip("\n")
+                        content = before_t.strip()
                 content_clean = content.strip()
                 reasoning_clean = reasoning_content.strip()
                 tcs = m.get("tool_calls") or []
@@ -1124,6 +1168,7 @@ def main():
     parser.add_argument("--use_copy_bias", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--auto_consolidate", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip_thinking", action=argparse.BooleanOptionalAction, default=False, help="Skip <think> monologue by default unless enable_thinking=true")
+    parser.add_argument("--max_think_tokens", type=int, default=1536, help="Max tokens inside <think> before forcing </think> (0 = unlimited)")
     parser.add_argument("--loop_breaker", action=argparse.BooleanOptionalAction, default=True, help="Enable online cycle & n-gram LoopBreaker (default: True)")
     parser.add_argument("--loop_ngram_size", type=int, default=16, help="N-gram repeat ban window size for LoopBreaker")
     parser.add_argument("--loop_max_period", type=int, default=24, help="Max periodic cycle length (tokens) detected by LoopBreaker")
