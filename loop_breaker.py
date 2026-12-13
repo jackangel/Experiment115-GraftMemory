@@ -26,17 +26,17 @@ class LoopBreaker:
     def __init__(
         self,
         prompt_len: int,
-        ngram_size: int = 8,
+        ngram_size: int = 16,
         max_period: int = 24,
-        window_size: int = 256,
+        window_size: int = 512,
         escape_token_ids: Optional[Sequence[int]] = None,
         eos_token_id: Optional[int] = None,
         penalty: float = 1e6,
     ):
         self.prompt_len = int(prompt_len)
-        self.ngram_size = max(3, int(ngram_size))
+        self.ngram_size = max(4, int(ngram_size))
         self.max_period = max(2, int(max_period))
-        self.window_size = max(32, int(window_size))
+        self.window_size = max(64, int(window_size))
         self.escape_token_ids = [int(t) for t in (escape_token_ids or []) if int(t) >= 0]
         self.eos_token_id = int(eos_token_id) if eos_token_id is not None and eos_token_id >= 0 else None
         self.penalty = float(penalty)
@@ -44,16 +44,16 @@ class LoopBreaker:
 
     def _apply_to_gen(self, gen: Sequence[int], scores: np.ndarray) -> np.ndarray:
         n_gen = len(gen)
-        if n_gen < 3:
+        if n_gen < 4:
             return scores
 
         vocab_len = len(scores)
         banned = set()
 
         # 1. Exact periodic cycle detection (p = 1 .. max_period)
-        max_p = min(self.max_period, n_gen // 2)
+        max_p = min(self.max_period, n_gen // 3)
         for p in range(1, max_p + 1):
-            reps_needed = 3 if p <= 3 else 2
+            reps_needed = 4 if p <= 3 else 3
             if n_gen >= p * reps_needed:
                 tail = gen[-p:]
                 matched = True
@@ -82,14 +82,14 @@ class LoopBreaker:
                 if 0 <= tid < vocab_len:
                     scores[tid] -= self.penalty
 
-            # Escalating escape hatch if model repeatedly tries to loop
-            if self.breaks_triggered >= 2:
+            # Gentle escape nudge only after repeated breaks, without forcing EOS
+            if self.breaks_triggered >= 3:
                 for esc in self.escape_token_ids:
                     if 0 <= esc < vocab_len and esc not in banned:
-                        scores[esc] += 4.0
-            if self.breaks_triggered >= 6 and self.eos_token_id is not None:
+                        scores[esc] += 2.0
+            if self.breaks_triggered >= 20 and self.eos_token_id is not None:
                 if 0 <= self.eos_token_id < vocab_len and self.eos_token_id not in banned:
-                    scores[self.eos_token_id] += 8.0
+                    scores[self.eos_token_id] += 6.0
 
         return scores
 

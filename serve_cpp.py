@@ -253,13 +253,13 @@ class CppShelfGraftEngine:
              shelves when high-confidence lexical matches occur.
         """
         state = {"cand_flat": None, "sim_weight": 0.0, "step": 0, "top_sim": 0.0}
-        escape_toks = self.llm.tokenize(b"\n.</think>", add_bos=False, special=True)
+        escape_toks = self.llm.tokenize(b"\n</think>", add_bos=False, special=True)
         loop_breaker = LoopBreaker(
             prompt_len=len(prompt_tokens),
             ngram_size=self.args.loop_ngram_size,
             max_period=self.args.loop_max_period,
             escape_token_ids=escape_toks,
-            eos_token_id=self.llm.token_eos(),
+            eos_token_id=None,  # Never force premature EOS during long code/tool generation
         ) if self.args.loop_breaker else None
 
         if use_shelf_bank and self.shelf_bank.num_shelves > 0 and len(prompt_tokens) > 0:
@@ -655,6 +655,11 @@ class CppShelfGraftEngine:
             if tool_calls:
                 finish_reason = "tool_calls"
                 print(f"[TOOL_CALL stream] {tool_calls}", flush=True)
+            elif in_tool_call and "<tool_call>" in acc:
+                # Unclosed/malformed <tool_call> — flush it to client instead of silently dropping
+                _, remainder = acc.split("<tool_call>", 1)
+                if remainder:
+                    yield "<tool_call>" + remainder
 
             if sess is not None:
                 sess["last_text"] = f"{prompt}\n{acc}"
@@ -1053,9 +1058,9 @@ def main():
     parser.add_argument("--auto_consolidate", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip_thinking", action=argparse.BooleanOptionalAction, default=False, help="Skip <think> monologue by default unless enable_thinking=true")
     parser.add_argument("--loop_breaker", action=argparse.BooleanOptionalAction, default=True, help="Enable online cycle & n-gram LoopBreaker (default: True)")
-    parser.add_argument("--loop_ngram_size", type=int, default=8, help="N-gram repeat ban window size for LoopBreaker")
+    parser.add_argument("--loop_ngram_size", type=int, default=16, help="N-gram repeat ban window size for LoopBreaker")
     parser.add_argument("--loop_max_period", type=int, default=24, help="Max periodic cycle length (tokens) detected by LoopBreaker")
-    parser.add_argument("--repeat_penalty", type=float, default=1.08, help="Mild llama.cpp repeat penalty")
+    parser.add_argument("--repeat_penalty", type=float, default=1.05, help="Mild llama.cpp repeat penalty")
     parser.add_argument("--default_max_tokens", type=int, default=2_000_000, help="Default max_tokens when omitted by client (default: 2000000)")
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
