@@ -250,8 +250,16 @@ class CppShelfGraftEngine:
                 )
                 room = max(256, tail_keep - len(recall_hdr))
                 trimmed = tail_ids[-room:]
-                tail_split = min(128, len(trimmed))
-                active_ids = pinned_sys + trimmed[:-tail_split] + recall_hdr + trimmed[-tail_split:]
+                # Align trimmed to the first <|im_start|> boundary if present so we don't start mid-turn
+                im_start_toks = self.llm.tokenize(b"<|im_start|>", add_bos=False, special=True)
+                if im_start_toks:
+                    im_start_id = int(im_start_toks[0])
+                    for k in range(min(512, len(trimmed))):
+                        if int(trimmed[k]) == im_start_id:
+                            trimmed = trimmed[k:]
+                            break
+                # Place recalled memory right after pinned_sys, never inside the recent conversation tail
+                active_ids = pinned_sys + recall_hdr + trimmed
         except Exception as exc:
             print(f"[!] Virtual context recall error: {exc}", flush=True)
         return active_ids, ctx, total_len, overflow_len
@@ -277,11 +285,16 @@ class CppShelfGraftEngine:
             "top_sim": 0.0,
             "in_think": False,
             "think_steps": 0,
+            "in_tool_call": False,
         }
         think_open_toks = self.llm.tokenize(b"<think>", add_bos=False, special=True)
         think_close_toks = self.llm.tokenize(b"</think>", add_bos=False, special=True)
+        tc_open_toks = self.llm.tokenize(b"<tool_call>", add_bos=False, special=True)
+        tc_close_toks = self.llm.tokenize(b"</tool_call>", add_bos=False, special=True)
         think_open_id = int(think_open_toks[0]) if think_open_toks else None
         think_close_id = int(think_close_toks[0]) if think_close_toks else None
+        tc_open_id = int(tc_open_toks[0]) if tc_open_toks else None
+        tc_close_id = int(tc_close_toks[0]) if tc_close_toks else None
         if think_open_id is not None and think_open_id in prompt_tokens[-6:]:
             if think_close_id is None or think_close_id not in prompt_tokens[-6:]:
                 state["in_think"] = True
@@ -342,13 +355,19 @@ class CppShelfGraftEngine:
                     if 0 < tid < len(scores) and tid not in protected_ids:
                         scores[tid] -= 0.5
 
-            # Exact 2-gram / 3-gram continuation copy bias from retrieved shelf tokens
-            if self.sidecar.enable_copy_bias and state["cand_flat"] is not None and len(input_ids) >= 2:
+            # Exact 3-gram continuation copy bias from high-confidence retrieved shelf tokens
+            # Never apply inside <tool_call> so structured JSON/XML/code is never hijacked.
+            if (
+                not state["in_tool_call"]
+                and self.sidecar.enable_copy_bias
+                and state["cand_flat"] is not None
+                and len(input_ids) >= 3
+            ):
                 cand = state["cand_flat"]
-                t_prev2, t_prev1 = int(input_ids[-2]), int(input_ids[-1])
+                t_prev3, t_prev2, t_prev1 = int(input_ids[-3]), int(input_ids[-2]), int(input_ids[-1])
                 bonus = self.sidecar.copy_gain * state["sim_weight"]
-                for j in range(1, len(cand) - 1):
-                    if cand[j] == t_prev1 and cand[j - 1] == t_prev2:
+                for j in range(2, len(cand) - 1):
+                    if cand[j] == t_prev1 and cand[j - 1] == t_prev2 and cand[j - 2] == t_prev3:
                         nxt = int(cand[j + 1])
                         if 0 < nxt < len(scores) and nxt not in protected_ids:
                             scores[nxt] += bonus
@@ -371,6 +390,10 @@ class CppShelfGraftEngine:
                     state["think_steps"] = 0
                 elif think_close_id is not None and last_tok == think_close_id:
                     state["in_think"] = False
+                if tc_open_id is not None and last_tok == tc_open_id:
+                    state["in_tool_call"] = True
+                elif tc_close_id is not None and last_tok == tc_close_id:
+                    state["in_tool_call"] = False
 
             if state["in_think"]:
                 state["think_steps"] += 1
@@ -568,13 +591,19 @@ class CppShelfGraftEngine:
         return text, "stop"
 
     def _consolidate_text(self, text: str) -> int:
-        # Strip chat-template control tags so boundary tokens never enter shelf_bank
-        cleaned = (
-            text.replace("<|im_start|>", "")
-            .replace("<|im_end|>", "")
-            .replace("<think>", "")
-            .replace("</think>", "")
-        )
+        # Strip chat-template and tool XML control tags so boundary tokens never enter shelf_bank
+        cleaned = text
+        for tag in (
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ):
+            cleaned = cleaned.replace(tag, "")
         toks = self.llm.tokenize(cleaned.encode("utf-8", errors="ignore"), add_bos=False)
         if len(toks) < self.shelf_bank.chunk_size:
             return 0
@@ -1149,6 +1178,10 @@ def make_handler(engine: CppShelfGraftEngine):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Serve GGUF model via llama.cpp C++/CUDA with Hidden-State Shelf Graft.")
     parser.add_argument("--gguf_path", type=str, required=True, help="Path to .gguf model file")
     parser.add_argument("--shelf_bank", type=str, required=True, help="Path to ExternalShelfBank checkpoint (.pt)")
@@ -1163,8 +1196,8 @@ def main():
     parser.add_argument("--d_key", type=int, default=64)
     parser.add_argument("--chunk_size", type=int, default=64)
     parser.add_argument("--top_k", type=int, default=4)
-    parser.add_argument("--min_sim", type=float, default=0.68)
-    parser.add_argument("--copy_gain", type=float, default=12.0)
+    parser.add_argument("--min_sim", type=float, default=0.85)
+    parser.add_argument("--copy_gain", type=float, default=4.0)
     parser.add_argument("--use_copy_bias", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--auto_consolidate", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip_thinking", action=argparse.BooleanOptionalAction, default=False, help="Skip <think> monologue by default unless enable_thinking=true")
