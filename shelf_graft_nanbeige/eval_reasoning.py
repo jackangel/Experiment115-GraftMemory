@@ -27,8 +27,8 @@ from reasoning_bank import ReasoningBank
 def main():
     parser = argparse.ArgumentParser(description="Verify Phase 1 & Phase 2 reasoning memory.")
     parser.add_argument("--base_model", type=str, default="Nanbeige/Nanbeige4.3-3B")
-    parser.add_argument("--adapters", type=str, default="checkpoints_graft/best_adapters.pt")
-    parser.add_argument("--bank", type=str, default="checkpoints_graft/shelf_bank.pt")
+    parser.add_argument("--adapters", type=str, default="checkpoints_nanbeige/best_adapters.pt")
+    parser.add_argument("--bank", type=str, default="checkpoints_nanbeige/shelf_bank.pt")
     parser.add_argument("--load_in_4bit", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()

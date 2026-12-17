@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--eval_interval", type=int, default=100)
     parser.add_argument("--save_interval", type=int, default=200)
     parser.add_argument("--log_interval", type=int, default=10)
-    parser.add_argument("--save_dir", type=str, default="checkpoints_graft")
+    parser.add_argument("--save_dir", type=str, default="checkpoints_nanbeige")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
 

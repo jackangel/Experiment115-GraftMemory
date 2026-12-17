@@ -9,16 +9,16 @@ if not defined GGUF_PATH set GGUF_PATH=models\Nanbeige4.3-3B-Q6_K.gguf
 echo [*] Launching Shelf-Grafted Nanbeige4.3-3B server (thinking enabled) on http://127.0.0.1:8000 ...
 "%PYTHON_EXE%" -u shelf_graft_nanbeige\serve_cpp.py ^
   --gguf_path "%GGUF_PATH%" ^
-  --shelf_bank checkpoints_graft\shelf_bank.pt ^
-  --reasoning_bank checkpoints_graft\reasoning_bank.pt ^
-  --self_weights checkpoints_graft\self_modified_weights.pt ^
+  --shelf_bank checkpoints_nanbeige\shelf_bank.pt ^
+  --reasoning_bank checkpoints_nanbeige\reasoning_bank.pt ^
+  --self_weights checkpoints_nanbeige\self_modified_weights.pt ^
   --served_model_name "Nanbeige/Nanbeige4.3-3B" ^
   --max_active_tokens 32768 ^
   --max_shelves 131072 ^
   --max_kv_ram_mb 16384 ^
   --kv_paging_mode kv ^
   --kv_recall_band 4096 ^
-  --kv_backing_dir checkpoints_graft\kv_cache_backing ^
+  --kv_backing_dir checkpoints_nanbeige\kv_cache_backing ^
   --kv_block_routing ^
   --kv_block_top_k 64 ^
   --shelf_key_quant int8 ^

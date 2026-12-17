@@ -88,7 +88,7 @@ Pretrained adapter and memory bank checkpoints for `Nanbeige/Nanbeige4.3-3B` are
 ```bash
 huggingface-cli download jackangel/NanbeigeMemoryGraft \
   best_adapters.pt shelf_bank.pt reasoning_bank.pt \
-  --local-dir checkpoints_graft
+  --local-dir checkpoints_nanbeige
 ```
 
 ### 3. Tune the Grafted Adapters (12 GB GPU)
@@ -102,7 +102,7 @@ python shelf_graft_nanbeige/train_graft.py \
   --data input.txt \
   --seq_len 1024 --batch_size 1 --grad_accum 8 \
   --optimizer adamw8bit --lr 3e-4 --max_steps 400 \
-  --save_dir checkpoints_graft
+  --save_dir checkpoints_nanbeige
 ```
 
 **Multi-dataset Parquet streaming:**
@@ -115,18 +115,18 @@ python shelf_graft_nanbeige/train_graft.py \
   --text_column "wiki=text,code=content" \
   --seq_len 1024 --batch_size 1 --grad_accum 8 \
   --optimizer adamw8bit --lr 3e-4 --max_steps 400 \
-  --save_dir checkpoints_graft
+  --save_dir checkpoints_nanbeige
 ```
 
-*(Add `--tune_reasoning_only --resume checkpoints_graft/best_adapters.pt` to freeze the shelf retriever and tune only `ReasoningBankRetriever` + `ThoughtStateCarryover`.)*
+*(Add `--tune_reasoning_only --resume checkpoints_nanbeige/best_adapters.pt` to freeze the shelf retriever and tune only `ReasoningBankRetriever` + `ThoughtStateCarryover`.)*
 
 ### 4. Continuous-Learning Interactive Chat
 ```bash
 python shelf_graft_nanbeige/chat_continuous.py \
   --base_model "Nanbeige/Nanbeige4.3-3B" \
-  --adapters checkpoints_graft/best_adapters.pt \
-  --bank checkpoints_graft/shelf_bank.pt \
-  --reasoning_bank checkpoints_graft/reasoning_bank.pt
+  --adapters checkpoints_nanbeige/best_adapters.pt \
+  --bank checkpoints_nanbeige/shelf_bank.pt \
+  --reasoning_bank checkpoints_nanbeige/reasoning_bank.pt
 ```
 Chat commands:
 - `/ingest <path>` — Ingest a file/codebase directly into `ExternalShelfBank`.
@@ -141,8 +141,8 @@ Chat commands:
 ```bash
 python shelf_graft_nanbeige/serve_cpp.py \
   --gguf_path /path/to/model.gguf \
-  --shelf_bank checkpoints_graft/shelf_bank.pt \
-  --reasoning_bank checkpoints_graft/reasoning_bank.pt \
+  --shelf_bank checkpoints_nanbeige/shelf_bank.pt \
+  --reasoning_bank checkpoints_nanbeige/reasoning_bank.pt \
   --served_model_name "Nanbeige/Nanbeige4.3-3B" \
   --max_active_tokens 32768 --max_shelves 65536 \
   --host 127.0.0.1 --port 8000
@@ -153,9 +153,9 @@ All required checkpoints are passed explicitly as CLI arguments:
 ```bash
 python shelf_graft_nanbeige/serve.py \
   --base_model "Nanbeige/Nanbeige4.3-3B" \
-  --adapters checkpoints_graft/best_adapters.pt \
-  --shelf_bank checkpoints_graft/shelf_bank.pt \
-  --reasoning_bank checkpoints_graft/reasoning_bank.pt \
+  --adapters checkpoints_nanbeige/best_adapters.pt \
+  --shelf_bank checkpoints_nanbeige/shelf_bank.pt \
+  --reasoning_bank checkpoints_nanbeige/reasoning_bank.pt \
   --host 127.0.0.1 --port 8000
 ```
 Endpoints:
@@ -169,11 +169,11 @@ Endpoints:
 ### 6. Verification Suites
 - **Backbone preservation + continuous learning check:**
   ```bash
-  python shelf_graft_nanbeige/eval_graft.py --base_model "Nanbeige/Nanbeige4.3-3B" --adapters checkpoints_graft/best_adapters.pt --bank checkpoints_graft/shelf_bank.pt
+  python shelf_graft_nanbeige/eval_graft.py --base_model "Nanbeige/Nanbeige4.3-3B" --adapters checkpoints_nanbeige/best_adapters.pt --bank checkpoints_nanbeige/shelf_bank.pt
   ```
 - **4-Million-Token Virtual Context + Phase 1/2 Reasoning benchmark:**
   ```bash
-  python shelf_graft_nanbeige/test_4m_and_reasoning.py --base_model "Nanbeige/Nanbeige4.3-3B" --adapters checkpoints_graft/best_adapters.pt --target_shelves 64000
+  python shelf_graft_nanbeige/test_4m_and_reasoning.py --base_model "Nanbeige/Nanbeige4.3-3B" --adapters checkpoints_nanbeige/best_adapters.pt --target_shelves 64000
   ```
 
 ---

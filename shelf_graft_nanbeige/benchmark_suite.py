@@ -290,7 +290,7 @@ def run_cross_arch_check(second_model_id: str, device: str):
 def main():
     parser = argparse.ArgumentParser(description="Run full peer-review benchmark suite.")
     parser.add_argument("--base_model", type=str, default="Nanbeige/Nanbeige4.3-3B")
-    parser.add_argument("--adapters", type=str, default="checkpoints_graft/best_adapters.pt")
+    parser.add_argument("--adapters", type=str, default="checkpoints_nanbeige/best_adapters.pt")
     parser.add_argument("--data", type=str, default=os.path.join(_PARENT_DIR, "input.txt"))
     parser.add_argument("--target_shelves", type=int, default=64_000)
     parser.add_argument("--second_model", type=str, default="Qwen/Qwen2.5-0.5B")

@@ -78,7 +78,7 @@ def build_4m_haystack(
 def main():
     parser = argparse.ArgumentParser(description="4M-token virtual context & reasoning verification suite.")
     parser.add_argument("--base_model", type=str, default="Nanbeige/Nanbeige4.3-3B")
-    parser.add_argument("--adapters", type=str, default="checkpoints_graft/best_adapters.pt")
+    parser.add_argument("--adapters", type=str, default="checkpoints_nanbeige/best_adapters.pt")
     parser.add_argument("--data", type=str, default=os.path.join(_PARENT_DIR, "input.txt"))
     parser.add_argument("--target_shelves", type=int, default=64_000, help="64,000 * 64 = 4,096,000 tokens")
     parser.add_argument("--out_json", type=str, default="results/shelf_graft_4m_report.json")

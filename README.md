@@ -76,14 +76,14 @@ Pretrained adapter and memory bank `.pt` files are published on Hugging Face:
 
 | Model | Hugging Face Repo | Target Directory |
 | :--- | :--- | :--- |
-| **Nanbeige4.3-3B** | [jackangel/NanbeigeMemoryGraft](https://huggingface.co/jackangel/NanbeigeMemoryGraft) | `checkpoints_graft/` |
+| **Nanbeige4.3-3B** | [jackangel/NanbeigeMemoryGraft](https://huggingface.co/jackangel/NanbeigeMemoryGraft) | `checkpoints_nanbeige/` |
 | **MiniCPM5-15B-A2.5B** | [jackangel/MiniCPM5MemoryGraft](https://huggingface.co/jackangel/MiniCPM5MemoryGraft) | `checkpoints_minicpm5/` |
 
 Download them with `huggingface-cli` (or `hf download`):
 
 ```bash
 # Nanbeige4.3-3B checkpoints
-huggingface-cli download jackangel/NanbeigeMemoryGraft --local-dir checkpoints_graft
+huggingface-cli download jackangel/NanbeigeMemoryGraft --local-dir checkpoints_nanbeige
 
 # MiniCPM5-15B-A2.5B checkpoints
 huggingface-cli download jackangel/MiniCPM5MemoryGraft --local-dir checkpoints_minicpm5
@@ -137,16 +137,16 @@ Or directly with Python:
 ```bash
 python -u shelf_graft_nanbeige/serve_cpp.py \
   --gguf_path models/Nanbeige4.3-3B-Q6_K.gguf \
-  --shelf_bank checkpoints_graft/shelf_bank.pt \
-  --reasoning_bank checkpoints_graft/reasoning_bank.pt \
-  --self_weights checkpoints_graft/self_modified_weights.pt \
+  --shelf_bank checkpoints_nanbeige/shelf_bank.pt \
+  --reasoning_bank checkpoints_nanbeige/reasoning_bank.pt \
+  --self_weights checkpoints_nanbeige/self_modified_weights.pt \
   --served_model_name "Nanbeige/Nanbeige4.3-3B" \
   --max_active_tokens 32768 \
   --max_shelves 131072 \
   --max_kv_ram_mb 16384 \
   --kv_paging_mode kv \
   --kv_recall_band 4096 \
-  --kv_backing_dir checkpoints_graft/kv_cache_backing \
+  --kv_backing_dir checkpoints_nanbeige/kv_cache_backing \
   --kv_block_routing \
   --kv_block_top_k 64 \
   --shelf_key_quant int8 \

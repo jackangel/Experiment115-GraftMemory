@@ -64,9 +64,9 @@ def consolidate_text(model: ShelfGraftedCausalLM, tokenizer, text: str, shelf_ba
 def main():
     parser = argparse.ArgumentParser(description="Continuous-learning chat with a shelf-grafted 3B model.")
     parser.add_argument("--base_model", type=str, default="Nanbeige/Nanbeige4.3-3B")
-    parser.add_argument("--adapters", type=str, default="checkpoints_graft/best_adapters.pt")
-    parser.add_argument("--bank", type=str, default="checkpoints_graft/shelf_bank.pt")
-    parser.add_argument("--reasoning_bank", type=str, default="checkpoints_graft/reasoning_bank.pt")
+    parser.add_argument("--adapters", type=str, default="checkpoints_nanbeige/best_adapters.pt")
+    parser.add_argument("--bank", type=str, default="checkpoints_nanbeige/shelf_bank.pt")
+    parser.add_argument("--reasoning_bank", type=str, default="checkpoints_nanbeige/reasoning_bank.pt")
     parser.add_argument("--load_in_4bit", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max_new_tokens", type=int, default=256)
     parser.add_argument("--surprisal_threshold", type=float, default=3.0)
