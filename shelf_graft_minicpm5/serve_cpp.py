@@ -698,6 +698,7 @@ class MiniCPM5ShelfGraftEngine:
         use_shelf_bank: bool,
         use_reasoning_bank: bool,
         allow_copy_bias: bool = True,
+        prior_think_tokens: Optional[List[int]] = None,
     ):
         state = {
             "cand_flat": None,
@@ -754,6 +755,7 @@ class MiniCPM5ShelfGraftEngine:
                 max_period=self.args.loop_max_period,
                 escape_token_ids=escape_ids,
                 eos_token_id=self.llm.token_eos(),
+                prior_think_tokens=prior_think_tokens,
             )
             if self.args.loop_breaker
             else None
@@ -2467,6 +2469,7 @@ class MiniCPM5ShelfGraftEngine:
                     use_shelf_bank,
                     use_reasoning_bank,
                     allow_copy_bias=not bool(tools),
+                    prior_think_tokens=sess.get("last_think_ids") if sess is not None else None,
                 )
                 for piece, tok_id, fin in self._iter_incremental_tokens(
                     ctx_ptr=ctx_ptr,
@@ -2539,6 +2542,14 @@ class MiniCPM5ShelfGraftEngine:
                 sess["last_text"] = f"{prompt}\n{acc}"
                 sess["last_reply"] = self._clean_reply(acc)
                 sess["last_state_key"] = self.sidecar.last_state_key
+                if "</think>" in acc:
+                    think_part = acc.split("</think>", 1)[0]
+                    if think_part:
+                        sess["last_think_ids"] = self.llm.tokenize(
+                            think_part.encode("utf-8", errors="ignore"),
+                            add_bos=False,
+                            special=False,
+                        )[-2048:]
                 if last_lp is not None:
                     sess["last_hidden_state"] = last_lp._state.get("last_hidden_state")
                     sess["last_scores"] = last_lp._state.get("last_scores")

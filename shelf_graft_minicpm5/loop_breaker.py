@@ -16,7 +16,7 @@ intervention without hurting normal prose, code, or structured output:
      `</think>` tokens so the model exits a stuck reasoning monologue cleanly.
 """
 
-from typing import Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 
@@ -32,6 +32,8 @@ class LoopBreaker:
         escape_token_ids: Optional[Sequence[int]] = None,
         eos_token_id: Optional[int] = None,
         penalty: float = 1e6,
+        prior_think_tokens: Optional[Sequence[int]] = None,
+        echo_ngram_size: int = 20,
     ):
         self.prompt_len = int(prompt_len)
         self.ngram_size = max(4, int(ngram_size))
@@ -41,6 +43,15 @@ class LoopBreaker:
         self.eos_token_id = int(eos_token_id) if eos_token_id is not None and eos_token_id >= 0 else None
         self.penalty = float(penalty)
         self.breaks_triggered = 0
+        self.echo_ngram_size = max(8, int(echo_ngram_size))
+        self._prior_ngrams: Dict[Tuple[int, ...], Set[int]] = {}
+        if prior_think_tokens:
+            ptoks = [int(t) for t in prior_think_tokens]
+            k = self.echo_ngram_size - 1
+            if len(ptoks) > k:
+                for i in range(len(ptoks) - k):
+                    key = tuple(ptoks[i : i + k])
+                    self._prior_ngrams.setdefault(key, set()).add(ptoks[i + k])
 
     def _apply_to_gen(self, gen: Sequence[int], scores: np.ndarray) -> np.ndarray:
         n_gen = len(gen)
@@ -75,6 +86,13 @@ class LoopBreaker:
             for i in range(limit + 1):
                 if recent[i : i + n - 1] == prefix:
                     banned.add(int(recent[i + n - 1]))
+
+        # 3. Cross-turn <think> echo guard (prevents verbatim multi-turn reasoning loops)
+        if self._prior_ngrams and n_gen >= self.echo_ngram_size - 1:
+            ekey = tuple(int(t) for t in gen[-(self.echo_ngram_size - 1) :])
+            echo_next = self._prior_ngrams.get(ekey)
+            if echo_next:
+                banned.update(echo_next)
 
         if banned:
             self.breaks_triggered += 1
