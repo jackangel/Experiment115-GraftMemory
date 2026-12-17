@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Compiled native binaries (build from https://github.com/jackangel/llama-cpp-ext-memory)
+shelf_graft_nanbeige/bin/
+shelf_graft_minicpm5/bin/
+*.dll
+*.so
+*.dylib
+
+# Checkpoints, model weights, and KV backing stores
+checkpoints_*/
+models/
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.bin
+kv_cache_backing/
+
+# Logs & runtime state
+logs/
+*.log
+*.jsonl
+*.db
+*.db-wal
+*.db-shm
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

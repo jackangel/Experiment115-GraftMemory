@@ -14,15 +14,24 @@ Architecture:
 """
 
 import math
+import mmap
 import os
 import time
+import zlib
+from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    import lz4.frame as _lz4_frame  # type: ignore
+except ImportError:
+    _lz4_frame = None
 
 
 class ExternalShelfBank:
@@ -45,11 +54,17 @@ class ExternalShelfBank:
         vocab_size: int = 32000,
         key_quant: str = "none",
         token_dtype: str = "int32",
+        n_layer: int = 0,
+        n_head_kv: int = 0,
+        d_head_k: int = 0,
+        block_key_quant: str = "int8",
     ):
         if key_quant not in ("none", "float16", "int8"):
             raise ValueError(f"Unsupported key_quant='{key_quant}'. Expected 'none', 'float16', or 'int8'.")
         if token_dtype not in ("int32", "int64"):
             raise ValueError(f"Unsupported token_dtype='{token_dtype}'. Expected 'int32' or 'int64'.")
+        if block_key_quant not in ("int8", "float16"):
+            raise ValueError(f"Unsupported block_key_quant='{block_key_quant}'. Expected 'int8' or 'float16'.")
 
         self.d_key = d_key
         self.chunk_size = chunk_size
@@ -60,8 +75,15 @@ class ExternalShelfBank:
         self.key_quant = key_quant
         self.token_dtype = token_dtype
         self._tok_torch_dtype = torch.int32 if token_dtype == "int32" else torch.long
+        self.n_layer = int(n_layer)
+        self.n_head_kv = int(n_head_kv)
+        self.d_head_k = int(d_head_k)
+        self.block_key_quant = block_key_quant
+        self.has_block_keys = self.n_layer > 0 and self.n_head_kv > 0 and self.d_head_k > 0
         self.num_shelves = 0
         self.write_ptr = 0
+        self.shelf_sessions: List[str] = [""] * max_shelves
+        self.chunk_groups: List[int] = [-1] * max_shelves
 
         # Storage buffers in host RAM
         if backing_path and os.path.exists(backing_path + "_keys.npy"):
@@ -93,6 +115,60 @@ class ExternalShelfBank:
                     self.key_scales = self.key_scales.pin_memory()
             self.is_mmap = False
 
+        # Optional per-layer, per-KV-head block-key buffers (K_min, K_max, optional K_rep)
+        self.block_k_min: Optional[Union[torch.Tensor, np.ndarray]] = None
+        self.block_k_max: Optional[Union[torch.Tensor, np.ndarray]] = None
+        self.block_k_rep: Optional[Union[torch.Tensor, np.ndarray]] = None
+        self.block_k_scales: Optional[Union[torch.Tensor, np.ndarray]] = None
+        self.block_orig_p0: Optional[Union[torch.Tensor, np.ndarray]] = None
+        self._block_is_mmap: bool = False
+
+        if self.has_block_keys:
+            bk_shape = (max_shelves, self.n_layer, self.n_head_kv, self.d_head_k)
+            bs_shape = (max_shelves, self.n_layer, self.n_head_kv, 1)
+            if backing_path and os.path.exists(backing_path + "_block_k_min.npy") and os.path.exists(backing_path + "_block_k_max.npy"):
+                self.block_k_min = np.load(backing_path + "_block_k_min.npy", mmap_mode="r+")
+                self.block_k_max = np.load(backing_path + "_block_k_max.npy", mmap_mode="r+")
+                if os.path.exists(backing_path + "_block_k_rep.npy"):
+                    self.block_k_rep = np.load(backing_path + "_block_k_rep.npy", mmap_mode="r+")
+                if block_key_quant == "int8" and os.path.exists(backing_path + "_block_k_scales.npy"):
+                    self.block_k_scales = np.load(backing_path + "_block_k_scales.npy", mmap_mode="r+")
+                if os.path.exists(backing_path + "_block_orig_p0.npy"):
+                    self.block_orig_p0 = np.load(backing_path + "_block_orig_p0.npy", mmap_mode="r+")
+                else:
+                    self.block_orig_p0 = torch.zeros((max_shelves,), dtype=torch.int32)
+                self._block_is_mmap = True
+            else:
+                bk_dtype = torch.int8 if block_key_quant == "int8" else torch.float16
+                if backing_path:
+                    np_dtype = np.int8 if block_key_quant == "int8" else np.float16
+                    os.makedirs(os.path.dirname(os.path.abspath(backing_path)), exist_ok=True)
+                    self.block_k_min = np.lib.format.open_memmap(
+                        backing_path + "_block_k_min.npy", mode="w+", dtype=np_dtype, shape=bk_shape
+                    )
+                    self.block_k_max = np.lib.format.open_memmap(
+                        backing_path + "_block_k_max.npy", mode="w+", dtype=np_dtype, shape=bk_shape
+                    )
+                    if block_key_quant == "int8":
+                        self.block_k_scales = np.lib.format.open_memmap(
+                            backing_path + "_block_k_scales.npy", mode="w+", dtype=np.float16, shape=bs_shape
+                        )
+                        self.block_k_scales[...] = 1.0
+                    self.block_orig_p0 = np.lib.format.open_memmap(
+                        backing_path + "_block_orig_p0.npy", mode="w+", dtype=np.int32, shape=(max_shelves,)
+                    )
+                    self._block_is_mmap = True
+                else:
+                    self.block_k_min = torch.zeros(bk_shape, dtype=bk_dtype)
+                    self.block_k_max = torch.zeros(bk_shape, dtype=bk_dtype)
+                    if block_key_quant == "int8":
+                        self.block_k_scales = torch.ones(bs_shape, dtype=torch.float16)
+                    self.block_orig_p0 = torch.zeros((max_shelves,), dtype=torch.int32)
+                    # Do NOT pin_memory() the 8M-token block-key tables: they are read by CPU/C++
+                    # router scoring (not CUDA DMA) and pinning multi-GB host buffers on Windows
+                    # exhausts non-pageable physical RAM / commit charge across long sessions.
+                    self._block_is_mmap = False
+
         self._gpu_keys: Optional[torch.Tensor] = None
         self._gpu_key_scales: Optional[torch.Tensor] = None
         self._gpu_keys_valid_count: int = 0
@@ -120,20 +196,212 @@ class ExternalShelfBank:
         host_keys = _nbytes(self.keys)
         host_scales = _nbytes(self.key_scales)
         host_tokens = _nbytes(self.tokens)
+        host_block_keys = (
+            _nbytes(self.block_k_min)
+            + _nbytes(self.block_k_max)
+            + _nbytes(self.block_k_rep)
+            + _nbytes(self.block_k_scales)
+            + _nbytes(self.block_orig_p0)
+        )
         gpu_total = _nbytes(self._gpu_keys) + _nbytes(self._gpu_key_scales) + _nbytes(self._gpu_tokens)
         return {
             "host_keys_bytes": host_keys,
             "host_scales_bytes": host_scales,
             "host_tokens_bytes": host_tokens,
-            "host_total_bytes": host_keys + host_scales + host_tokens,
+            "host_block_keys_bytes": host_block_keys,
+            "host_total_bytes": host_keys + host_scales + host_tokens + host_block_keys,
             "gpu_total_bytes": gpu_total,
         }
+
+    def _ensure_block_k_rep(self):
+        if self.block_k_rep is not None or not self.has_block_keys:
+            return
+        bk_shape = (self.max_shelves, self.n_layer, self.n_head_kv, self.d_head_k)
+        if self._block_is_mmap and self.backing_path:
+            np_dtype = np.int8 if self.block_key_quant == "int8" else np.float16
+            self.block_k_rep = np.lib.format.open_memmap(
+                self.backing_path + "_block_k_rep.npy", mode="w+", dtype=np_dtype, shape=bk_shape
+            )
+        else:
+            bk_dtype = torch.int8 if self.block_key_quant == "int8" else torch.float16
+            self.block_k_rep = torch.zeros(bk_shape, dtype=bk_dtype)
+
+    def write_block_keys(
+        self,
+        shelf_id: int,
+        k_min: Union[np.ndarray, torch.Tensor],
+        k_max: Union[np.ndarray, torch.Tensor],
+        k_rep: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        orig_p0: int = 0,
+    ) -> None:
+        """
+        Writes per-layer, per-KV-head block keys (K_min, K_max, optional K_rep)
+        for a single shelf into the host-RAM / mmap block-key bank.
+        Expected shape of k_min/k_max/k_rep: [n_layer, n_head_kv, d_head_k].
+        """
+        if not self.has_block_keys:
+            raise RuntimeError("ExternalShelfBank was initialized with n_layer=0 (block keys disabled).")
+        if shelf_id < 0 or shelf_id >= self.max_shelves:
+            raise IndexError(f"shelf_id={shelf_id} out of bounds [0, {self.max_shelves}).")
+
+        expected_shape = (self.n_layer, self.n_head_kv, self.d_head_k)
+        k_min_t = torch.as_tensor(k_min).detach().cpu().to(torch.float32)
+        k_max_t = torch.as_tensor(k_max).detach().cpu().to(torch.float32)
+        if tuple(k_min_t.shape) != expected_shape or tuple(k_max_t.shape) != expected_shape:
+            raise ValueError(
+                f"Expected k_min/k_max shape {expected_shape}, got {tuple(k_min_t.shape)} and {tuple(k_max_t.shape)}."
+            )
+
+        k_rep_t: Optional[torch.Tensor] = None
+        if k_rep is not None:
+            k_rep_t = torch.as_tensor(k_rep).detach().cpu().to(torch.float32)
+            if tuple(k_rep_t.shape) != expected_shape:
+                raise ValueError(f"Expected k_rep shape {expected_shape}, got {tuple(k_rep_t.shape)}.")
+            self._ensure_block_k_rep()
+
+        if self.block_key_quant == "int8":
+            max_abs = torch.maximum(k_min_t.abs(), k_max_t.abs())
+            if k_rep_t is not None:
+                max_abs = torch.maximum(max_abs, k_rep_t.abs())
+            scales = max_abs.amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            q_min = torch.round(k_min_t / scales).clamp(-127, 127).to(torch.int8)
+            q_max = torch.round(k_max_t / scales).clamp(-127, 127).to(torch.int8)
+            q_scales = scales.to(torch.float16)
+            q_rep = torch.round(k_rep_t / scales).clamp(-127, 127).to(torch.int8) if k_rep_t is not None else None
+        else:
+            q_min = k_min_t.to(torch.float16)
+            q_max = k_max_t.to(torch.float16)
+            q_scales = None
+            q_rep = k_rep_t.to(torch.float16) if k_rep_t is not None else None
+
+        if self._block_is_mmap:
+            self.block_k_min[shelf_id] = q_min.numpy()
+            self.block_k_max[shelf_id] = q_max.numpy()
+            if q_scales is not None and self.block_k_scales is not None:
+                self.block_k_scales[shelf_id] = q_scales.numpy()
+            if q_rep is not None and self.block_k_rep is not None:
+                self.block_k_rep[shelf_id] = q_rep.numpy()
+            if self.block_orig_p0 is not None:
+                self.block_orig_p0[shelf_id] = int(orig_p0)
+        else:
+            self.block_k_min[shelf_id].copy_(q_min)
+            self.block_k_max[shelf_id].copy_(q_max)
+            if q_scales is not None and self.block_k_scales is not None:
+                self.block_k_scales[shelf_id].copy_(q_scales)
+            if q_rep is not None and self.block_k_rep is not None:
+                self.block_k_rep[shelf_id].copy_(q_rep)
+            if self.block_orig_p0 is not None:
+                self.block_orig_p0[shelf_id] = int(orig_p0)
+
+        if shelf_id >= self.num_shelves:
+            self.num_shelves = shelf_id + 1
+
+    def get_block_key_bank_ptrs(self) -> Tuple[int, int, int, int, int, int, bool]:
+        """
+        Returns raw ctypes-compatible buffer pointers and metadata for
+        `llama_kv_block_router_set_bank`:
+          (k_min_ptr, k_max_ptr, k_rep_ptr, scales_ptr, orig_p0_ptr, num_shelves, is_int8)
+        """
+        if not self.has_block_keys:
+            return (0, 0, 0, 0, 0, 0, False)
+
+        def _ptr(buf) -> int:
+            if buf is None:
+                return 0
+            if isinstance(buf, np.ndarray):
+                return int(buf.ctypes.data)
+            return int(buf.data_ptr())
+
+        return (
+            _ptr(self.block_k_min),
+            _ptr(self.block_k_max),
+            _ptr(self.block_k_rep),
+            _ptr(self.block_k_scales),
+            _ptr(self.block_orig_p0),
+            int(self.num_shelves),
+            self.block_key_quant == "int8",
+        )
+
+    def query_block_keys(
+        self,
+        q_per_layer: torch.Tensor,
+        top_k: int = 16,
+        session_id: Optional[str] = None,
+    ) -> List[Tuple[int, float]]:
+        """
+        Python-side Quest-style block-key scoring:
+          score(s) = sum_{l, h, d} max(q[l, h, d] * K_min[s, l, h_kv, d],
+                                       q[l, h, d] * K_max[s, l, h_kv, d])
+        Supports both [n_layer, n_head_kv, d_head_k] and GQA [n_layer, n_head, d_head_k].
+        Returns list of (shelf_id, score) sorted descending.
+        """
+        if not self.has_block_keys or self.num_shelves == 0 or top_k <= 0:
+            return []
+
+        q = q_per_layer.detach().cpu().to(torch.float32)
+        if q.ndim != 3 or q.shape[0] != self.n_layer or q.shape[2] != self.d_head_k:
+            raise ValueError(
+                f"Expected q_per_layer shape [{self.n_layer}, n_head, {self.d_head_k}], got {tuple(q.shape)}."
+            )
+        if q.shape[1] == self.n_head_kv:
+            q_gqa = q.unsqueeze(2)  # [L, H_kv, 1, D]
+        elif q.shape[1] % self.n_head_kv == 0:
+            gqa = q.shape[1] // self.n_head_kv
+            q_gqa = q.view(self.n_layer, self.n_head_kv, gqa, self.d_head_k)
+        else:
+            raise ValueError(
+                f"n_head={q.shape[1]} must be divisible by n_head_kv={self.n_head_kv}."
+            )
+
+        N = self.num_shelves
+        all_scores = torch.empty((N,), dtype=torch.float32)
+        chunk_scan = 4096
+        q_exp = q_gqa.unsqueeze(0)  # [1, L, H_kv, gqa, D]
+
+        for st in range(0, N, chunk_scan):
+            en = min(st + chunk_scan, N)
+            km_raw = self.block_k_min[st:en]
+            kx_raw = self.block_k_max[st:en]
+            km = torch.from_numpy(km_raw) if isinstance(km_raw, np.ndarray) else km_raw
+            kx = torch.from_numpy(kx_raw) if isinstance(kx_raw, np.ndarray) else kx_raw
+            km_f = km.to(torch.float32)
+            kx_f = kx.to(torch.float32)
+
+            if self.block_key_quant == "int8" and self.block_k_scales is not None:
+                sc_raw = self.block_k_scales[st:en]
+                sc = torch.from_numpy(sc_raw) if isinstance(sc_raw, np.ndarray) else sc_raw
+                sc_f = sc.to(torch.float32)
+                km_f = km_f * sc_f
+                kx_f = kx_f * sc_f
+
+            km_exp = km_f.unsqueeze(3)  # [C, L, H_kv, 1, D]
+            kx_exp = kx_f.unsqueeze(3)
+            chunk_scores = torch.maximum(km_exp * q_exp, kx_exp * q_exp).sum(dim=(-1, -2, -3, -4))
+            all_scores[st:en] = chunk_scores
+
+        if session_id is not None:
+            mask = torch.tensor(
+                [self.shelf_sessions[i] == session_id for i in range(N)],
+                dtype=torch.bool,
+            )
+            if not bool(mask.any()):
+                return []
+            all_scores = all_scores.masked_fill(~mask, float("-inf"))
+            eligible = int(mask.sum().item())
+        else:
+            eligible = N
+
+        actual_k = min(top_k, eligible)
+        top_vals, top_idxs = torch.topk(all_scores, k=actual_k)
+        return [(int(idx), float(val)) for idx, val in zip(top_idxs.tolist(), top_vals.tolist())]
 
     def add_shelves(
         self,
         new_keys: torch.Tensor,
         new_tokens: torch.Tensor,
         overwrite_oldest: bool = True,
+        session_id: str = "",
+        chunk_group_id: int = -1,
     ) -> int:
         """
         Appends new shelves into the persistent external store.
@@ -141,6 +409,8 @@ class ExternalShelfBank:
             new_keys: [K, d_key] key vectors
             new_tokens: [K, chunk_size] raw token IDs
             overwrite_oldest: whether to wrap around circularly if max_shelves is reached
+            session_id: session identifier scoping this shelf ("" for legacy/global)
+            chunk_group_id: contiguous chunk group identifier (-1 for legacy/unassigned)
         Returns:
             start_index: beginning index of newly inserted shelves
         """
@@ -172,6 +442,8 @@ class ExternalShelfBank:
             self.tokens[self.write_ptr : self.write_ptr + len1].copy_(tokens_cpu[:len1])
             if q_scales is not None and self.key_scales is not None:
                 self.key_scales[self.write_ptr : self.write_ptr + len1].copy_(q_scales[:len1])
+        self.shelf_sessions[self.write_ptr : self.write_ptr + len1] = [session_id] * len1
+        self.chunk_groups[self.write_ptr : self.write_ptr + len1] = [chunk_group_id] * len1
 
         # Second slice (if wrapping around)
         if len2 > 0:
@@ -185,6 +457,8 @@ class ExternalShelfBank:
                 self.tokens[:len2].copy_(tokens_cpu[len1:])
                 if q_scales is not None and self.key_scales is not None:
                     self.key_scales[:len2].copy_(q_scales[len1:])
+            self.shelf_sessions[:len2] = [session_id] * len2
+            self.chunk_groups[:len2] = [chunk_group_id] * len2
 
         self.write_ptr = (self.write_ptr + num_new) % self.max_shelves
         self.num_shelves = min(self.max_shelves, self.num_shelves + num_new)
@@ -201,6 +475,8 @@ class ExternalShelfBank:
         tokens: Union[torch.Tensor, List[int]],
         batch_size: int = 1024,
         overwrite_oldest: bool = False,
+        session_id: str = "",
+        chunk_group_id: int = -1,
     ) -> int:
         """
         Chunks a 1D token sequence of arbitrary length (e.g. 1M tokens) into
@@ -229,7 +505,13 @@ class ExternalShelfBank:
             keys = compute_chunk_landmarks(
                 c_batch, vocab_size=self.vocab_size, d_key=self.d_key, device=torch.device("cpu")
             )
-            self.add_shelves(keys, c_batch, overwrite_oldest=overwrite_oldest)
+            self.add_shelves(
+                keys,
+                c_batch,
+                overwrite_oldest=overwrite_oldest,
+                session_id=session_id,
+                chunk_group_id=chunk_group_id,
+            )
         return n_chunks
 
     @contextmanager
@@ -237,6 +519,8 @@ class ExternalShelfBank:
         self,
         tokens: Optional[Union[torch.Tensor, List[int]]] = None,
         batch_size: int = 1024,
+        session_id: str = "",
+        chunk_group_id: int = -1,
     ):
         """
         Context manager for temporary (ephemeral) inference-time corpus ingestion.
@@ -250,9 +534,20 @@ class ExternalShelfBank:
             self._temp_base_num = saved_num
         try:
             if tokens is not None:
-                self.ingest_tokens(tokens, batch_size=batch_size, overwrite_oldest=False)
+                self.ingest_tokens(
+                    tokens,
+                    batch_size=batch_size,
+                    overwrite_oldest=False,
+                    session_id=session_id,
+                    chunk_group_id=chunk_group_id,
+                )
             yield self
         finally:
+            prev_num = self.num_shelves
+            if prev_num > saved_num:
+                clear_len = prev_num - saved_num
+                self.shelf_sessions[saved_num:prev_num] = [""] * clear_len
+                self.chunk_groups[saved_num:prev_num] = [-1] * clear_len
             self.num_shelves = saved_num
             self.write_ptr = saved_ptr
             self._temp_base_num = saved_temp_base
@@ -280,6 +575,8 @@ class ExternalShelfBank:
             "token_dtype": self.token_dtype,
             "keys": keys_to_save.clone(),
             "tokens": tokens_to_save.clone(),
+            "shelf_sessions": list(self.shelf_sessions[:self.num_shelves]),
+            "chunk_groups": list(self.chunk_groups[:self.num_shelves]),
         }
         if scales_to_save is not None:
             payload["key_scales"] = scales_to_save.clone()
@@ -293,6 +590,15 @@ class ExternalShelfBank:
         num = min(data["num_shelves"], self.max_shelves)
         self.num_shelves = num
         self.write_ptr = data.get("write_ptr", num % self.max_shelves)
+
+        loaded_sessions = data.get("shelf_sessions")
+        loaded_groups = data.get("chunk_groups")
+        self.shelf_sessions = [""] * self.max_shelves
+        self.chunk_groups = [-1] * self.max_shelves
+        if loaded_sessions is not None:
+            self.shelf_sessions[:num] = [str(s) for s in loaded_sessions[:num]]
+        if loaded_groups is not None:
+            self.chunk_groups[:num] = [int(g) for g in loaded_groups[:num]]
 
         loaded_keys = data["keys"][:num]
         loaded_scales = data.get("key_scales")
@@ -390,8 +696,33 @@ class ExternalShelfBank:
             self._gpu_tokens[start:N].copy_(new_slice.to(device=device, dtype=torch.int32, non_blocking=True))
             self._gpu_tokens_valid_count = N
 
+    def get_session_mask(self, session_id: str) -> torch.Tensor:
+        """
+        Returns a boolean CPU tensor of shape `[num_shelves]` where True
+        indicates the shelf belongs to `session_id`.
+        """
+        if self.num_shelves == 0:
+            return torch.zeros((0,), dtype=torch.bool)
+        return torch.tensor(
+            [self.shelf_sessions[i] == session_id for i in range(self.num_shelves)],
+            dtype=torch.bool,
+        )
+
+    def can_pair_neighbor(self, idx_a: int, idx_b: int) -> bool:
+        """
+        Returns True iff both shelf indices are in-bounds and share the same
+        `session_id` and `chunk_group_id` (preventing cross-session or
+        cross-group neighbor pairing).
+        """
+        if idx_a < 0 or idx_b < 0 or idx_a >= self.num_shelves or idx_b >= self.num_shelves:
+            return False
+        return (
+            self.shelf_sessions[idx_a] == self.shelf_sessions[idx_b]
+            and self.chunk_groups[idx_a] == self.chunk_groups[idx_b]
+        )
+
     def _select_topk_with_reserved(
-        self, sim: torch.Tensor, top_k: int
+        self, sim: torch.Tensor, top_k: int, temp_base: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         When temporary/spilled shelves exist [temp_base, total), reserves up to
@@ -400,7 +731,8 @@ class ExternalShelfBank:
         """
         total = sim.shape[-1]
         actual_k = min(top_k, total)
-        temp_base = self._temp_base_num
+        if temp_base is None:
+            temp_base = self._temp_base_num
         if temp_base is None or temp_base <= 0 or temp_base >= total or actual_k <= 1:
             return sim.topk(actual_k, dim=-1)
 
@@ -420,17 +752,20 @@ class ExternalShelfBank:
         query: torch.Tensor,
         top_k: int = 4,
         gpu_chunk_transfer: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        session_id: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """
         Searches external memory for the most relevant knowledge shelves.
         Args:
             query: [B, T_or_heads, d_key] query vectors on target device (e.g. GPU)
             top_k: number of candidate shelves to retrieve
             gpu_chunk_transfer: whether to transfer retrieved token shelves directly to query.device
+            session_id: optional session filter; when provided, only shelves belonging
+                to `session_id` are eligible for retrieval
         Returns:
-            scores: [B, T_or_heads, top_k] cosine similarity scores
-            shelf_indices: [B, T_or_heads, top_k] retrieved shelf IDs
-            retrieved_tokens: [B, T_or_heads, top_k, chunk_size] token contents on query.device
+            scores: [B, T_or_heads, actual_k] cosine similarity scores
+            shelf_indices: [B, T_or_heads, actual_k] retrieved shelf IDs
+            retrieved_tokens: [B, T_or_heads, actual_k, chunk_size] token contents on query.device (or None)
         """
         if self.num_shelves == 0:
             dev = query.device
@@ -438,8 +773,20 @@ class ExternalShelfBank:
             return (
                 torch.zeros(sh, device=dev, dtype=query.dtype),
                 torch.zeros(sh, device=dev, dtype=torch.long),
-                torch.zeros(sh + (self.chunk_size,), device=dev, dtype=torch.long),
+                torch.zeros(sh + (self.chunk_size,), device=dev, dtype=torch.long) if gpu_chunk_transfer else None,
             )
+
+        valid_idx_list: Optional[List[int]] = None
+        if session_id is not None:
+            valid_idx_list = [i for i in range(self.num_shelves) if self.shelf_sessions[i] == session_id]
+            if not valid_idx_list:
+                dev = query.device
+                sh = query.shape[:-1] + (0,)
+                return (
+                    torch.zeros(sh, device=dev, dtype=query.dtype),
+                    torch.zeros(sh, device=dev, dtype=torch.long),
+                    torch.zeros(sh + (self.chunk_size,), device=dev, dtype=torch.long) if gpu_chunk_transfer else None,
+                )
 
         q_flat = F.normalize(query, p=2, dim=-1) # [..., d_key]
         orig_shape = q_flat.shape[:-1]
@@ -455,7 +802,16 @@ class ExternalShelfBank:
                 sim = torch.matmul(q_2d, k_dequant.t())
             else:
                 sim = torch.matmul(q_2d, self._gpu_keys[:self.num_shelves].t())  # [M, N_shelves]
-            scores_2d, topk_idx_2d = self._select_topk_with_reserved(sim, top_k)
+            if valid_idx_list is not None:
+                valid_idx_t = torch.tensor(valid_idx_list, dtype=torch.long, device=device)
+                sim_filtered = sim[:, valid_idx_t]
+                tb = None
+                if self._temp_base_num is not None:
+                    tb = sum(1 for i in valid_idx_list if i < self._temp_base_num)
+                scores_2d, pos_2d = self._select_topk_with_reserved(sim_filtered, top_k, temp_base=tb)
+                topk_idx_2d = valid_idx_t[pos_2d]
+            else:
+                scores_2d, topk_idx_2d = self._select_topk_with_reserved(sim, top_k)
         else:
             # CPU RAM linear scan (chunked when int8 to keep scratch RAM tiny)
             q_cpu = q_2d.detach().cpu().to(torch.float32)
@@ -479,7 +835,16 @@ class ExternalShelfBank:
                 if isinstance(keys_active, np.ndarray):
                     keys_active = torch.from_numpy(keys_active)
                 sim = torch.matmul(q_cpu, keys_active.to(torch.float32).t())
-            scores_2d, topk_idx_2d = self._select_topk_with_reserved(sim, top_k)
+            if valid_idx_list is not None:
+                valid_idx_t = torch.tensor(valid_idx_list, dtype=torch.long)
+                sim_filtered = sim[:, valid_idx_t]
+                tb = None
+                if self._temp_base_num is not None:
+                    tb = sum(1 for i in valid_idx_list if i < self._temp_base_num)
+                scores_2d, pos_2d = self._select_topk_with_reserved(sim_filtered, top_k, temp_base=tb)
+                topk_idx_2d = valid_idx_t[pos_2d]
+            else:
+                scores_2d, topk_idx_2d = self._select_topk_with_reserved(sim, top_k)
             scores_2d = scores_2d.to(device=device, dtype=query.dtype)
             topk_idx_2d = topk_idx_2d.to(device=device)
 
@@ -497,7 +862,7 @@ class ExternalShelfBank:
                     retrieved_cpu = torch.from_numpy(self.tokens[flat_indices.numpy()])
                 else:
                     retrieved_cpu = self.tokens[flat_indices]
-                actual_k = min(top_k, self.num_shelves)
+                actual_k = scores_2d.shape[-1]
                 retrieved_tokens = retrieved_cpu.to(device=device, non_blocking=True).view(*orig_shape, actual_k, self.chunk_size)
         else:
             retrieved_tokens = None
@@ -805,4 +1170,404 @@ def consolidate_surprisal_chunks(
 
     shelf_bank.add_shelves(new_keys, new_chunks, overwrite_oldest=True)
     return len(chunks_list)
+
+
+# ==============================================================================
+# Bounded KV-Cache Shelf Store (Host-RAM LRU + Optional Disk-Mmap Backing)
+# ==============================================================================
+@dataclass
+class KVShelfEntry:
+    """Metadata index entry for a serialized KV-cache shelf."""
+
+    shelf_id: int
+    orig_p0: int
+    orig_p1: int
+    n_tokens: int
+    raw_bytes: int
+    stored_bytes: int
+    last_access_step: int
+    storage_tier: str  # "ram" or "disk"
+    compressed: bool = True
+    codec: str = "none"  # "lz4", "zlib", or "none"
+    disk_path: Optional[str] = None
+    session_id: str = ""
+    chunk_group_id: int = -1
+
+
+class KVShelfStore:
+    """
+    Bounded host-RAM LRU store for serialized KV-cache shelf blobs, paired with
+    `ExternalShelfBank` by `shelf_id`.
+
+    When `current_ram_bytes + len(blob) > max_kv_ram_bytes`, least-recently-used
+    `"ram"` entries are evicted:
+      - If `backing_dir` is configured, evicted blobs are spilled to
+        `backing_dir/shelf_{id}.kv` and read back via `mmap` on demand.
+      - Otherwise, the oldest KV blob is dropped cleanly (while token IDs and
+        landmark keys remain in `ExternalShelfBank` for text-prefill fallback).
+    """
+
+    def __init__(
+        self,
+        max_kv_ram_mb: Union[int, float] = 4096,
+        backing_dir: Optional[str] = None,
+        compress: bool = True,
+        shelf_bank: Optional[ExternalShelfBank] = None,
+    ):
+        self.max_kv_ram_mb = max_kv_ram_mb
+        self.max_kv_ram_bytes = max(0, int(float(max_kv_ram_mb) * 1024 * 1024))
+        self.backing_dir = backing_dir
+        self.compress = compress
+        self.shelf_bank = shelf_bank
+
+        if self.backing_dir is not None:
+            os.makedirs(self.backing_dir, exist_ok=True)
+
+        self._entries: Dict[int, KVShelfEntry] = {}
+        self._ram_blobs: "OrderedDict[int, bytes]" = OrderedDict()
+        self._landmarks: Dict[int, torch.Tensor] = {}
+        self._access_step: int = 0
+        self.current_ram_bytes: int = 0
+        self.current_disk_bytes: int = 0
+        self.evicted_shelves: int = 0
+
+    def _compress_blob(self, raw: bytes) -> Tuple[bytes, bool, str]:
+        if not self.compress:
+            return raw, False, "none"
+        if _lz4_frame is not None:
+            return _lz4_frame.compress(raw), True, "lz4"
+        return zlib.compress(raw, level=1), True, "zlib"
+
+    @staticmethod
+    def _decompress_blob(blob: bytes, compressed: bool, codec: str) -> bytes:
+        if not compressed or codec == "none":
+            return blob
+        if codec == "lz4":
+            if _lz4_frame is None:
+                raise RuntimeError("lz4.frame is required to decompress an lz4 KV shelf blob.")
+            return _lz4_frame.decompress(blob)
+        if codec == "zlib":
+            return zlib.decompress(blob)
+        raise ValueError(f"Unknown KV shelf compression codec: {codec!r}")
+
+    def _disk_path_for(self, shelf_id: int) -> str:
+        assert self.backing_dir is not None
+        return os.path.join(self.backing_dir, f"shelf_{shelf_id}.kv")
+
+    @staticmethod
+    def _write_disk_blob(path: str, blob: bytes) -> None:
+        with open(path, "wb") as f:
+            f.write(blob)
+
+    @staticmethod
+    def _read_disk_blob(path: str) -> bytes:
+        size = os.path.getsize(path)
+        if size == 0:
+            return b""
+        with open(path, "rb") as f:
+            with mmap.mmap(f.fileno(), length=0, access=mmap.ACCESS_READ) as mm:
+                return mm[:]
+
+    @staticmethod
+    def _remove_disk_file(path: Optional[str]) -> None:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _remove_existing(self, shelf_id: int) -> None:
+        old = self._entries.pop(shelf_id, None)
+        if old is None:
+            return
+        if old.storage_tier == "ram":
+            old_blob = self._ram_blobs.pop(shelf_id, None)
+            if old_blob is not None:
+                self.current_ram_bytes -= len(old_blob)
+        elif old.storage_tier == "disk":
+            self.current_disk_bytes = max(0, self.current_disk_bytes - old.stored_bytes)
+            self._remove_disk_file(old.disk_path)
+        self._landmarks.pop(shelf_id, None)
+
+    def _evict_one_lru(self) -> bool:
+        if not self._ram_blobs:
+            return False
+        evict_id, evict_blob = self._ram_blobs.popitem(last=False)
+        self.current_ram_bytes -= len(evict_blob)
+        entry = self._entries.get(evict_id)
+        if self.backing_dir is not None and entry is not None:
+            path = self._disk_path_for(evict_id)
+            self._write_disk_blob(path, evict_blob)
+            entry.storage_tier = "disk"
+            entry.disk_path = path
+            self.current_disk_bytes += len(evict_blob)
+        else:
+            self._entries.pop(evict_id, None)
+            self._landmarks.pop(evict_id, None)
+            self.evicted_shelves += 1
+        return True
+
+    def _ensure_ram_budget_for(self, needed_bytes: int) -> bool:
+        if needed_bytes > self.max_kv_ram_bytes:
+            while self._ram_blobs:
+                self._evict_one_lru()
+            return False
+        while self.current_ram_bytes + needed_bytes > self.max_kv_ram_bytes and self._ram_blobs:
+            self._evict_one_lru()
+        return self.current_ram_bytes + needed_bytes <= self.max_kv_ram_bytes
+
+    def put(
+        self,
+        shelf_id: int,
+        kv_bytes: bytes,
+        orig_p0: int,
+        orig_p1: int,
+        n_tokens: int,
+        landmark_key: Optional[torch.Tensor] = None,
+        session_id: str = "",
+        chunk_group_id: int = -1,
+    ) -> KVShelfEntry:
+        """
+        Stores a serialized KV-cache shelf blob under `shelf_id` with bounded
+        host-RAM LRU eviction (and optional disk-mmap spill).
+        """
+        raw_bytes = len(kv_bytes)
+        blob, is_compressed, codec = self._compress_blob(kv_bytes)
+        stored_bytes = len(blob)
+
+        self._remove_existing(shelf_id)
+        self._access_step += 1
+
+        if landmark_key is not None:
+            lk = F.normalize(landmark_key.detach().cpu().to(torch.float32).reshape(-1), p=2, dim=-1)
+            self._landmarks[shelf_id] = lk
+
+        fits_ram = self._ensure_ram_budget_for(stored_bytes)
+        if fits_ram:
+            self._ram_blobs[shelf_id] = blob
+            self.current_ram_bytes += stored_bytes
+            entry = KVShelfEntry(
+                shelf_id=shelf_id,
+                orig_p0=int(orig_p0),
+                orig_p1=int(orig_p1),
+                n_tokens=int(n_tokens),
+                raw_bytes=raw_bytes,
+                stored_bytes=stored_bytes,
+                last_access_step=self._access_step,
+                storage_tier="ram",
+                compressed=is_compressed,
+                codec=codec,
+                disk_path=None,
+                session_id=session_id,
+                chunk_group_id=int(chunk_group_id),
+            )
+            self._entries[shelf_id] = entry
+            return entry
+
+        if self.backing_dir is not None:
+            path = self._disk_path_for(shelf_id)
+            self._write_disk_blob(path, blob)
+            self.current_disk_bytes += stored_bytes
+            entry = KVShelfEntry(
+                shelf_id=shelf_id,
+                orig_p0=int(orig_p0),
+                orig_p1=int(orig_p1),
+                n_tokens=int(n_tokens),
+                raw_bytes=raw_bytes,
+                stored_bytes=stored_bytes,
+                last_access_step=self._access_step,
+                storage_tier="disk",
+                compressed=is_compressed,
+                codec=codec,
+                disk_path=path,
+                session_id=session_id,
+                chunk_group_id=int(chunk_group_id),
+            )
+            self._entries[shelf_id] = entry
+            return entry
+
+        # Blob exceeds entire RAM budget and no backing_dir is configured:
+        # cannot retain in RAM without violating max_kv_ram_bytes.
+        self._landmarks.pop(shelf_id, None)
+        self.evicted_shelves += 1
+        return KVShelfEntry(
+            shelf_id=shelf_id,
+            orig_p0=int(orig_p0),
+            orig_p1=int(orig_p1),
+            n_tokens=int(n_tokens),
+            raw_bytes=raw_bytes,
+            stored_bytes=0,
+            last_access_step=self._access_step,
+            storage_tier="evicted",
+            compressed=is_compressed,
+            codec=codec,
+            disk_path=None,
+            session_id=session_id,
+            chunk_group_id=int(chunk_group_id),
+        )
+
+    def get(
+        self, shelf_id: int, session_id: Optional[str] = None
+    ) -> Optional[Tuple[bytes, int, int, int]]:
+        """
+        Retrieves `(raw_kv_bytes, orig_p0, orig_p1, n_tokens)` for `shelf_id`
+        from RAM or disk-mmap backing (promoting back to RAM when space allows).
+        When `session_id` is provided, returns `None` if the entry belongs to a
+        different session. Returns `None` if not present or evicted without disk backing.
+        """
+        entry = self._entries.get(shelf_id)
+        if entry is None:
+            return None
+        if session_id is not None and entry.session_id != session_id:
+            return None
+
+        self._access_step += 1
+        entry.last_access_step = self._access_step
+
+        if entry.storage_tier == "ram":
+            self._ram_blobs.move_to_end(shelf_id)
+            blob = self._ram_blobs[shelf_id]
+        elif entry.storage_tier == "disk":
+            if not entry.disk_path or not os.path.exists(entry.disk_path):
+                self._entries.pop(shelf_id, None)
+                self._landmarks.pop(shelf_id, None)
+                return None
+            blob = self._read_disk_blob(entry.disk_path)
+            if self._ensure_ram_budget_for(len(blob)):
+                old_disk = entry.disk_path
+                self.current_disk_bytes = max(0, self.current_disk_bytes - entry.stored_bytes)
+                self._ram_blobs[shelf_id] = blob
+                self.current_ram_bytes += len(blob)
+                entry.storage_tier = "ram"
+                entry.disk_path = None
+                self._remove_disk_file(old_disk)
+        else:
+            return None
+
+        raw_kv_bytes = self._decompress_blob(blob, entry.compressed, entry.codec)
+        return raw_kv_bytes, entry.orig_p0, entry.orig_p1, entry.n_tokens
+
+    def get_entry(self, shelf_id: int) -> Optional[KVShelfEntry]:
+        return self._entries.get(shelf_id)
+
+    def __contains__(self, shelf_id: int) -> bool:
+        return shelf_id in self._entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def search_landmarks(
+        self,
+        query: torch.Tensor,
+        top_k: int = 4,
+        session_id: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Searches stored KV shelves by landmark cosine similarity.
+        Uses locally attached `landmark_key`s if present; otherwise delegates to
+        `self.shelf_bank` when paired with an `ExternalShelfBank`.
+
+        Args:
+            query: `[..., d_key]` query vector(s)
+            top_k: maximum number of shelf IDs to return per query
+            session_id: optional session filter
+        Returns:
+            scores: `[..., actual_k]` float32 cosine similarity scores
+            shelf_ids: `[..., actual_k]` int64 shelf IDs
+        """
+        orig_shape = query.shape[:-1]
+        if self._landmarks:
+            if session_id is not None:
+                ids = [
+                    sid
+                    for sid in self._landmarks.keys()
+                    if (e := self._entries.get(sid)) is not None and e.session_id == session_id
+                ]
+            else:
+                ids = list(self._landmarks.keys())
+            if ids:
+                keys = torch.stack([self._landmarks[sid] for sid in ids], dim=0)  # [N, d_key]
+                q_2d = F.normalize(query.detach().cpu().to(torch.float32), p=2, dim=-1).reshape(-1, keys.shape[-1])
+                sim = torch.matmul(q_2d, keys.t())  # [M, N]
+                actual_k = min(top_k, len(ids))
+                scores_2d, pos_2d = sim.topk(actual_k, dim=-1)
+                id_tensor = torch.tensor(ids, dtype=torch.long)
+                shelf_ids_2d = id_tensor[pos_2d]
+                return (
+                    scores_2d.to(device=query.device, dtype=query.dtype).view(*orig_shape, actual_k),
+                    shelf_ids_2d.to(device=query.device).view(*orig_shape, actual_k),
+                )
+            dev = query.device
+            return (
+                torch.zeros(orig_shape + (0,), device=dev, dtype=query.dtype),
+                torch.zeros(orig_shape + (0,), device=dev, dtype=torch.long),
+            )
+
+        if self.shelf_bank is not None and self.shelf_bank.num_shelves > 0:
+            scores, shelf_ids, _ = self.shelf_bank.search(
+                query, top_k=top_k, gpu_chunk_transfer=False, session_id=session_id
+            )
+            return scores, shelf_ids
+
+        dev = query.device
+        return (
+            torch.zeros(orig_shape + (0,), device=dev, dtype=query.dtype),
+            torch.zeros(orig_shape + (0,), device=dev, dtype=torch.long),
+        )
+
+    def clear_session(self, session_id: str) -> int:
+        """
+        Removes all KV shelves belonging to `session_id` from RAM and disk.
+        Returns the number of shelves removed.
+        """
+        to_remove = [
+            sid for sid, entry in self._entries.items() if entry.session_id == session_id
+        ]
+        for sid in to_remove:
+            self._remove_existing(sid)
+        return len(to_remove)
+
+    def clear_temporary(self, base_shelf_id: int) -> int:
+        """
+        Removes all KV shelves with `shelf_id >= base_shelf_id` from RAM and disk.
+        Returns the number of shelves removed.
+        """
+        to_remove = [sid for sid in self._entries.keys() if sid >= base_shelf_id]
+        for sid in to_remove:
+            self._remove_existing(sid)
+        return len(to_remove)
+
+    @contextmanager
+    def temporary_kv_shelves(self, base_shelf_id: Optional[int] = None):
+        """
+        Context manager matching `ExternalShelfBank.temporary_shelves()` so
+        per-request temporary KV spills clean up automatically on exit.
+        """
+        if base_shelf_id is None:
+            base_shelf_id = (max(self._entries.keys()) + 1) if self._entries else 0
+        try:
+            yield self
+        finally:
+            self.clear_temporary(base_shelf_id)
+
+    def clear(self) -> None:
+        """Removes all KV shelves from RAM and disk."""
+        for sid in list(self._entries.keys()):
+            self._remove_existing(sid)
+
+    def memory_footprint_bytes(self) -> Dict[str, int]:
+        ram_shelves = 0
+        disk_shelves = 0
+        for entry in self._entries.values():
+            if entry.storage_tier == "ram":
+                ram_shelves += 1
+            elif entry.storage_tier == "disk":
+                disk_shelves += 1
+        return {
+            "ram_bytes": self.current_ram_bytes,
+            "disk_bytes": self.current_disk_bytes,
+            "ram_shelves": ram_shelves,
+            "disk_shelves": disk_shelves,
+            "evicted_shelves": self.evicted_shelves,
+        }
 
