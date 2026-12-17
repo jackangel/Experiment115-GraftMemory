@@ -1221,6 +1221,7 @@ class MiniCPM5ShelfGraftEngine:
         kv_state: ActiveKVState,
         max_keep: int,
         use_shelf_bank: bool,
+        min_evict_tokens: int = 0,
     ) -> bool:
         if self.kv_lib is None:
             return False
@@ -1241,8 +1242,8 @@ class MiniCPM5ShelfGraftEngine:
             if available_middle < chunk_size:
                 return False
 
-        raw_block = int(getattr(self.args, "kv_evict_block", 2048) or chunk_size)
-        aligned_block = max(chunk_size, (raw_block // chunk_size) * chunk_size)
+        raw_block = max(int(getattr(self.args, "kv_evict_block", 2048) or chunk_size), int(min_evict_tokens or 0))
+        aligned_block = max(chunk_size, ((raw_block + chunk_size - 1) // chunk_size) * chunk_size)
         n_chunks = min(aligned_block // chunk_size, available_middle // chunk_size)
         if n_chunks <= 0:
             return False
@@ -1727,14 +1728,21 @@ class MiniCPM5ShelfGraftEngine:
         bytes_transferred = 0
         rope_shifts: List[int] = []
 
+        can_defer_update = hasattr(self.kv_lib, "memory_update")
+        need_deferred_update = False
         for sid, kv_entry, s_toks, n_tok in plan:
             used_kv = False
             if kv_entry is not None:
                 raw_kv_bytes, orig_p0, _orig_p1, entry_n = kv_entry
                 rope_shift = cur_recall_dst_p0 - orig_p0
-                imported = self.kv_lib.import_range(
-                    ctx_ptr, 0, cur_recall_dst_p0, raw_kv_bytes, rope_shift
-                )
+                if can_defer_update:
+                    imported = self.kv_lib.import_range(
+                        ctx_ptr, 0, cur_recall_dst_p0, raw_kv_bytes, rope_shift, defer_update=True
+                    )
+                else:
+                    imported = self.kv_lib.import_range(
+                        ctx_ptr, 0, cur_recall_dst_p0, raw_kv_bytes, rope_shift
+                    )
                 if imported > 0:
                     cur_recall_dst_p0 += entry_n
                     recalled_toks.extend(s_toks[:entry_n])
@@ -1742,7 +1750,12 @@ class MiniCPM5ShelfGraftEngine:
                     bytes_transferred += len(raw_kv_bytes)
                     rope_shifts.append(rope_shift)
                     used_kv = True
+                    if can_defer_update and rope_shift != 0:
+                        need_deferred_update = True
             if not used_kv:
+                if need_deferred_update:
+                    self.kv_lib.memory_update(ctx_ptr)
+                    need_deferred_update = False
                 # Decode fallback shelf tokens directly onto seq_id=0 at cur_recall_dst_p0
                 # (causally valid position, no pos=0 BOS-less seq_id=1 decode).
                 self._set_embeddings(ctx_ptr, False)
@@ -1759,6 +1772,9 @@ class MiniCPM5ShelfGraftEngine:
                 cur_recall_dst_p0 += len(s_toks)
                 recalled_toks.extend(s_toks)
                 text_fallbacks += 1
+
+        if need_deferred_update:
+            self.kv_lib.memory_update(ctx_ptr)
 
         kv_state.active_tokens = kv_state.active_tokens[:history_end] + recalled_toks
         kv_state.recall_len = len(recalled_toks)
@@ -1794,7 +1810,10 @@ class MiniCPM5ShelfGraftEngine:
         for offset in range(0, total_toks, decode_step):
             sub_chunk = tokens[offset : offset + decode_step]
             while len(kv_state.active_tokens) + len(sub_chunk) > max_keep:
-                if not self._evict_middle_kv_chunk(ctx_ptr, kv_state, max_keep, use_shelf_bank):
+                needed = len(kv_state.active_tokens) + len(sub_chunk) - max_keep
+                if not self._evict_middle_kv_chunk(
+                    ctx_ptr, kv_state, max_keep, use_shelf_bank, min_evict_tokens=min(16384, needed)
+                ):
                     break
             is_final_chunk = (offset + len(sub_chunk)) >= total_toks
             if is_final_chunk and need_final_embeddings and len(sub_chunk) > 1:

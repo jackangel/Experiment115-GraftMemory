@@ -279,6 +279,26 @@ class KVShelfLib:
         self._llama_kv_window_slide = fn_slide
         self._has_kv_shelf = True
 
+        try:
+            fn_import_def = lib.llama_kv_shelf_import_range_deferred
+            fn_mem_upd = lib.llama_kv_memory_update
+            fn_import_def.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.c_int32,
+            ]
+            fn_import_def.restype = ctypes.c_size_t
+            fn_mem_upd.argtypes = [ctypes.c_void_p]
+            fn_mem_upd.restype = ctypes.c_bool
+            self._llama_kv_shelf_import_range_deferred = fn_import_def
+            self._llama_kv_memory_update = fn_mem_upd
+        except AttributeError:
+            self._llama_kv_shelf_import_range_deferred = None
+            self._llama_kv_memory_update = None
+
     def _bind_block_routing_symbols(self) -> None:
         lib = self._lib
         try:
@@ -623,6 +643,7 @@ class KVShelfLib:
         dst_p0: int,
         data: bytes,
         rope_shift: int = 0,
+        defer_update: bool = False,
     ) -> int:
         self._require_kv_shelf_api()
         if not data:
@@ -630,11 +651,18 @@ class KVShelfLib:
         ctx = _as_ctx_ptr(ctx_ptr)
         n = len(data)
         buf = (ctypes.c_uint8 * n).from_buffer_copy(data)
-        return int(
-            self._llama_kv_shelf_import_range(
-                ctx, seq_id, dst_p0, buf, n, rope_shift
-            )
+        fn = (
+            self._llama_kv_shelf_import_range_deferred
+            if (defer_update and getattr(self, "_llama_kv_shelf_import_range_deferred", None) is not None)
+            else self._llama_kv_shelf_import_range
         )
+        return int(fn(ctx, seq_id, dst_p0, buf, n, rope_shift))
+
+    def memory_update(self, ctx_ptr: Any) -> bool:
+        fn = getattr(self, "_llama_kv_memory_update", None)
+        if fn is None:
+            return False
+        return bool(fn(_as_ctx_ptr(ctx_ptr)))
 
     def window_slide(
         self, ctx_ptr: Any, seq_id: int, evict_p0: int, evict_p1: int
