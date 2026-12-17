@@ -1254,15 +1254,22 @@ class MiniCPM5ShelfGraftEngine:
             and getattr(self.kv_lib, "has_block_routing", False)
             and getattr(self.shelf_bank, "has_block_keys", False)
         )
+        bk_batch = None
+        if kv_block_routing:
+            bk_batch = self.kv_lib.export_block_keys(ctx_ptr, 0, evict_p0, evict_p1)
         exported_chunks: List[Tuple[int, int, List[int], bytes, Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int]]]] = []
-        for offset in range(0, block_len, chunk_size):
+        for b_idx, offset in enumerate(range(0, block_len, chunk_size)):
             c_p0 = evict_p0 + offset
             c_p1 = c_p0 + chunk_size
             evict_toks = list(kv_state.active_tokens[c_p0:c_p1])
             kv_bytes = self.kv_lib.export_range(ctx_ptr, 0, c_p0, c_p1)
             bk = None
-            if kv_block_routing:
-                bk = self.kv_lib.export_block_keys(ctx_ptr, 0, c_p0, c_p1)
+            if bk_batch is not None:
+                bk_min, bk_max, bk_rep, b_nl, b_nh, b_dh = bk_batch
+                if bk_min.ndim == 4 and b_idx < bk_min.shape[0]:
+                    bk = (bk_min[b_idx], bk_max[b_idx], bk_rep[b_idx], b_nl, b_nh, b_dh)
+                elif bk_min.ndim == 3:
+                    bk = bk_batch if b_idx == 0 else self.kv_lib.export_block_keys(ctx_ptr, 0, c_p0, c_p1)
             exported_chunks.append((c_p0, c_p1, evict_toks, kv_bytes, bk))
 
         rc = self.kv_lib.window_slide(ctx_ptr, 0, evict_p0, evict_p1)
@@ -1782,7 +1789,7 @@ class MiniCPM5ShelfGraftEngine:
         assert self.kv_lib is not None
         if not tokens:
             return
-        decode_step = max(512, max_keep // 2)
+        decode_step = min(4096, max(512, max_keep // 2))
         total_toks = len(tokens)
         for offset in range(0, total_toks, decode_step):
             sub_chunk = tokens[offset : offset + decode_step]

@@ -452,9 +452,16 @@ class KVShelfLib:
         if n_elems <= 0 or n_layer.value == 0 or n_head_kv.value == 0 or d_head.value == 0:
             return None
 
-        k_min = np.empty((n_layer.value, n_head_kv.value, d_head.value), dtype=np.float16)
-        k_max = np.empty((n_layer.value, n_head_kv.value, d_head.value), dtype=np.float16)
-        k_rep = np.empty((n_layer.value, n_head_kv.value, d_head.value), dtype=np.float16)
+        elems_per_block = int(n_layer.value) * int(n_head_kv.value) * int(d_head.value)
+        n_blocks = max(1, n_elems // elems_per_block) if elems_per_block > 0 else 1
+        shape = (
+            (n_layer.value, n_head_kv.value, d_head.value)
+            if n_blocks == 1
+            else (n_blocks, n_layer.value, n_head_kv.value, d_head.value)
+        )
+        k_min = np.empty(shape, dtype=np.float16)
+        k_max = np.empty(shape, dtype=np.float16)
+        k_rep = np.empty(shape, dtype=np.float16)
 
         written = int(
             self._llama_kv_shelf_export_block_keys(
