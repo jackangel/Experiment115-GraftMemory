@@ -1648,7 +1648,18 @@ class MiniCPM5ShelfGraftEngine:
                 else:
                     lo = mid
             split_pos = search_start + lo
-        else:
+
+        user_toks = self.llm.tokenize(b"<|im_start|>user", add_bos=False, special=True)
+        u_len = len(user_toks) if user_toks else 0
+        if u_len > 0 and len(tail_region) >= u_len:
+            for idx in range(len(tail_region) - u_len, -1, -1):
+                if tail_region[idx : idx + u_len] == user_toks:
+                    user_split = search_start + idx
+                    if user_split < split_pos:
+                        split_pos = user_split
+                    break
+
+        if split_pos == n:
             asst_toks = self.llm.tokenize(b"<|im_start|>assistant", add_bos=False, special=True)
             k_len = len(asst_toks) if asst_toks else 0
             if k_len > 0 and len(tail_region) >= k_len:
