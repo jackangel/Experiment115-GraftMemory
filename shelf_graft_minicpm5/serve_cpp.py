@@ -1484,10 +1484,24 @@ class MiniCPM5ShelfGraftEngine:
         return cls._parse_qwen4_tool_calls(text, schema_map)
 
     @staticmethod
-    def _clean_reply(text: str) -> str:
+    def _split_reasoning_and_content(text: str, prompt_in_think: bool = False) -> Tuple[str, str]:
         if "</think>" in text:
-            return text.split("</think>", 1)[1].strip()
-        return text
+            think_raw, visible_raw = text.split("</think>", 1)
+            reasoning = think_raw.strip()
+            if reasoning.startswith("<think>"):
+                reasoning = reasoning[len("<think>"):].strip()
+            visible = visible_raw.strip()
+            return reasoning, visible
+        if prompt_in_think:
+            return text.strip(), ""
+        if "<think>" in text:
+            before_raw, after_raw = text.split("<think>", 1)
+            return after_raw.strip(), before_raw.strip()
+        return "", text
+
+    @staticmethod
+    def _clean_reply(text: str) -> str:
+        return MiniCPM5ShelfGraftEngine._split_reasoning_and_content(text)[1]
 
     def _consolidate_text(self, text: str) -> int:
         cleaned = text
@@ -1529,7 +1543,7 @@ class MiniCPM5ShelfGraftEngine:
         if im_end_toks:
             im_end_id = int(im_end_toks[0])
             reserve = min(4096, max(64, max_keep // 4))
-            search_limit = min(len(tokens), max(64, max_keep - reserve), 18432)
+            search_limit = min(len(tokens), max(64, max_keep - reserve))
             ends_found = 0
             for idx in range(search_limit):
                 if int(tokens[idx]) == im_end_id:
@@ -2286,6 +2300,7 @@ class MiniCPM5ShelfGraftEngine:
         need_emb: bool,
         clear_seq: bool,
         include_global: bool = True,
+        recall_on_short: bool = False,
     ) -> int:
         assert self.kv_lib is not None
         if clear_seq:
@@ -2313,7 +2328,13 @@ class MiniCPM5ShelfGraftEngine:
             is_history=False,
         )
         kv_state.history_len = max(0, len(kv_state.active_tokens) - sys_end)
-        if use_shelf_bank and self.shelf_bank.num_shelves > 0:
+        should_recall = (
+            (len(full_toks) > max_keep)
+            or (kv_state.virtual_pos_offset > 0)
+            or (kv_state.evictions_count > 0)
+            or recall_on_short
+        )
+        if use_shelf_bank and self.shelf_bank.num_shelves > 0 and should_recall:
             self._page_recall_shelves(
                 ctx_ptr,
                 kv_state,
@@ -2356,6 +2377,7 @@ class MiniCPM5ShelfGraftEngine:
         max_keep: int,
         use_shelf_bank: bool,
         include_global: bool = True,
+        recall_on_short: bool = False,
     ) -> Tuple[int, int]:
         assert self.kv_lib is not None
         t_prep0 = time.perf_counter()
@@ -2395,6 +2417,7 @@ class MiniCPM5ShelfGraftEngine:
                 need_emb,
                 clear_seq=bool(kv_state.active_tokens),
                 include_global=include_global,
+                recall_on_short=recall_on_short,
             )
         else:
             hist_in_kv = kv_state.active_tokens[sys_end : sys_end + kv_state.history_len]
@@ -2432,11 +2455,15 @@ class MiniCPM5ShelfGraftEngine:
 
             if not need_full_reset:
                 # Page recall shelves at the tail (after stable_history_prefix, before ephemeral_tail)
+                should_recall = (
+                    (len(full_toks) > max_keep)
+                    or (kv_state.virtual_pos_offset > 0)
+                    or (kv_state.evictions_count > 0)
+                    or recall_on_short
+                )
                 if (
-                    kv_state.virtual_pos_offset == 0
-                    and len(full_toks) <= max_keep
-                    and kv_state.recall_len == 0
-                    and not (use_shelf_bank and self.shelf_bank.num_shelves > 0)
+                    not (use_shelf_bank and self.shelf_bank.num_shelves > 0)
+                    or (kv_state.recall_len == 0 and not should_recall)
                 ):
                     recall_changed = False
                 else:
@@ -2518,6 +2545,7 @@ class MiniCPM5ShelfGraftEngine:
                     need_emb,
                     clear_seq=True,
                     include_global=include_global,
+                    recall_on_short=recall_on_short,
                 )
 
         kv_state.last_delta_decoded = total_delta_decoded
@@ -2689,6 +2717,7 @@ class MiniCPM5ShelfGraftEngine:
         session_id: Optional[str] = None,
         max_think_tokens_override: Optional[int] = None,
         include_global: bool = True,
+        recall_on_short: bool = False,
     ) -> Dict[str, Any]:
         with self.lock:
             sess = self.sessions.setdefault(session_id, {"sym": SymbolicWorkingMemory()}) if session_id else None
@@ -2716,7 +2745,13 @@ class MiniCPM5ShelfGraftEngine:
                 max_keep = max(512, self.max_active_tokens - headroom)
                 kv_state = self._get_or_reset_kv_state(ctx_ptr, session_id)
                 _, spilled_toks = self._prepare_kv_for_prompt(
-                    ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank, include_global=include_global
+                    ctx_ptr,
+                    kv_state,
+                    full_toks,
+                    max_keep,
+                    use_shelf_bank,
+                    include_global=include_global,
+                    recall_on_short=recall_on_short,
                 )
                 last_lp = self._build_logits_processor(
                     kv_state.active_tokens,
@@ -2789,7 +2824,9 @@ class MiniCPM5ShelfGraftEngine:
                 comp_toks = int(out["usage"]["completion_tokens"])
                 active_toks_len = len(active_toks)
 
-            reply = self._clean_reply(raw_text)
+            reasoning_content, reply = self._split_reasoning_and_content(
+                raw_text, prompt_in_think=prompt.endswith("<think>\n")
+            )
 
             if sess is not None:
                 sess["last_text"] = f"{prompt}\n{reply}"
@@ -2819,6 +2856,7 @@ class MiniCPM5ShelfGraftEngine:
 
             return {
                 "text": reply,
+                "reasoning_content": reasoning_content,
                 "finish_reason": finish_reason,
                 "prompt_tokens": total_prompt_toks,
                 "active_tokens": active_toks_len,
@@ -2848,6 +2886,7 @@ class MiniCPM5ShelfGraftEngine:
         cancel_event: Optional[threading.Event] = None,
         max_think_tokens_override: Optional[int] = None,
         include_global: bool = True,
+        recall_on_short: bool = False,
     ):
         with self.lock:
             sess = self.sessions.setdefault(session_id, {"sym": SymbolicWorkingMemory()}) if session_id else None
@@ -2906,8 +2945,6 @@ class MiniCPM5ShelfGraftEngine:
             detok_pos = 0
             finish_reason = "stop"
             in_think = prompt.endswith("<think>\n")
-            if in_think:
-                yield "<think>\n"
             in_tool_call = False
             tool_end_tag = "</function>"
             pending = ""
@@ -2915,14 +2952,16 @@ class MiniCPM5ShelfGraftEngine:
 
             def _consume_piece(piece: str):
                 nonlocal in_think, in_tool_call, tool_end_tag, pending, tool_buf
-                out_chunks: List[str] = []
+                out_chunks: List[Any] = []
                 if in_think:
                     pending += piece
                     if "</think>" in pending:
                         think_part, after_think = pending.split("</think>", 1)
-                        out_chunks.append(think_part + "</think>")
+                        if think_part:
+                            out_chunks.append({"_reasoning": think_part})
                         in_think = False
                         pending = ""
+                        after_think = after_think.lstrip("\n")
                         if after_think:
                             out_chunks.extend(_consume_piece(after_think))
                     else:
@@ -2933,13 +2972,13 @@ class MiniCPM5ShelfGraftEngine:
                             before_xml = pending[:xml_idx]
                             after_xml = pending[xml_idx:]
                             if before_xml:
-                                out_chunks.append(before_xml)
-                            out_chunks.append("</think>\n")
+                                out_chunks.append({"_reasoning": before_xml})
                             in_think = False
                             pending = ""
                             out_chunks.extend(_consume_piece(after_xml))
                         elif "<" not in pending[-14:]:
-                            out_chunks.append(pending)
+                            if pending:
+                                out_chunks.append({"_reasoning": pending})
                             pending = ""
                     return out_chunks
 
@@ -2954,33 +2993,41 @@ class MiniCPM5ShelfGraftEngine:
                     return out_chunks
 
                 pending += piece
+                think_idx = pending.find("<think>")
                 fn_idx = pending.find("<function ")
                 tc_idx = pending.find("<tool_call>")
-                open_tag = None
-                open_idx = -1
-                if fn_idx != -1 and (tc_idx == -1 or fn_idx < tc_idx):
-                    open_tag = "<function "
-                    open_idx = fn_idx
-                    tool_end_tag = "</function>"
-                elif tc_idx != -1:
-                    open_tag = "<tool_call>"
-                    open_idx = tc_idx
-                    tool_end_tag = "</tool_call>"
+                candidates: List[Tuple[int, str, Optional[str]]] = []
+                if think_idx != -1:
+                    candidates.append((think_idx, "<think>", None))
+                if fn_idx != -1:
+                    candidates.append((fn_idx, "<function ", "</function>"))
+                if tc_idx != -1:
+                    candidates.append((tc_idx, "<tool_call>", "</tool_call>"))
 
-                if open_tag is not None:
+                if candidates:
+                    open_idx, open_tag, end_tag = min(candidates, key=lambda x: x[0])
                     before = pending[:open_idx]
                     after_open = pending[open_idx:]
                     if before:
                         out_chunks.append(before)
                     pending = ""
-                    in_tool_call = True
-                    tool_buf = after_open
-                    if tool_end_tag in tool_buf:
-                        _, after_tc = tool_buf.split(tool_end_tag, 1)
-                        in_tool_call = False
-                        tool_buf = ""
-                        if after_tc:
-                            out_chunks.extend(_consume_piece(after_tc))
+                    if open_tag == "<think>":
+                        in_think = True
+                        after_think_open = after_open[len("<think>"):]
+                        if after_think_open.startswith("\n"):
+                            after_think_open = after_think_open[1:]
+                        if after_think_open:
+                            out_chunks.extend(_consume_piece(after_think_open))
+                    else:
+                        in_tool_call = True
+                        tool_end_tag = end_tag or "</function>"
+                        tool_buf = after_open
+                        if tool_end_tag in tool_buf:
+                            _, after_tc = tool_buf.split(tool_end_tag, 1)
+                            in_tool_call = False
+                            tool_buf = ""
+                            if after_tc:
+                                out_chunks.extend(_consume_piece(after_tc))
                 elif "<" not in pending[-14:]:
                     out_chunks.append(pending)
                     pending = ""
@@ -2994,7 +3041,13 @@ class MiniCPM5ShelfGraftEngine:
                 self._active_cancel_event = cancel_event
                 try:
                     self._prepare_kv_for_prompt(
-                        ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank, include_global=include_global
+                        ctx_ptr,
+                        kv_state,
+                        full_toks,
+                        max_keep,
+                        use_shelf_bank,
+                        include_global=include_global,
+                        recall_on_short=recall_on_short,
                     )
                 except _RequestCancelledError:
                     return
@@ -3066,7 +3119,10 @@ class MiniCPM5ShelfGraftEngine:
                             yield c_out
 
             if pending:
-                yield pending
+                if in_think:
+                    yield {"_reasoning": pending}
+                else:
+                    yield pending
 
             _, tool_calls = self._parse_tool_calls(
                 acc, tools=tools, chat_format=getattr(self, "chat_format", "minicpm5")
@@ -3516,6 +3572,29 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                         )
                         if not _emit(f"data: {json.dumps(ev)}\n\n".encode("utf-8")):
                             return
+                    elif isinstance(item, dict) and "_reasoning" in item:
+                        reasoning_chunk = item["_reasoning"]
+                        if not reasoning_chunk:
+                            continue
+                        ev = (
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_chunk}, "finish_reason": None}],
+                            }
+                            if is_chat
+                            else {
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": reasoning_chunk, "logprobs": None, "finish_reason": None}],
+                            }
+                        )
+                        if not _emit(f"data: {json.dumps(ev)}\n\n".encode("utf-8")):
+                            return
                     else:
                         ev = (
                             {
@@ -3616,6 +3695,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                 if path in ("/v1/chat/completions", "/chat/completions"):
                     tools = data.get("tools")
                     include_global = bool(data.get("include_global", True))
+                    recall_on_short = bool(data.get("recall_on_short", getattr(engine.args, "kv_recall_on_short", False)))
                     prompt = engine._format_chat_prompt(
                         data.get("messages", []),
                         tools=tools,
@@ -3638,6 +3718,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             cancel_event=cancel_ev,
                             max_think_tokens_override=max_think_tokens_override,
                             include_global=include_global,
+                            recall_on_short=recall_on_short,
                         )
                         self._send_sse_stream(req_id, req_model, True, gen_iter, cancel_event=cancel_ev)
                     else:
@@ -3653,6 +3734,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             session_id=data.get("session_id"),
                             max_think_tokens_override=max_think_tokens_override,
                             include_global=include_global,
+                            recall_on_short=recall_on_short,
                         )
                         clean_txt, tool_calls = engine._parse_tool_calls(
                             res["text"],
@@ -3665,6 +3747,8 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             "role": "assistant",
                             "content": clean_txt if clean_txt else (None if tool_calls else ""),
                         }
+                        if res.get("reasoning_content"):
+                            msg_obj["reasoning_content"] = res["reasoning_content"]
                         if tool_calls:
                             msg_obj["tool_calls"] = tool_calls
                         fin_reason = "tool_calls" if tool_calls else res["finish_reason"]
@@ -3702,6 +3786,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                     raw_prompt = data.get("prompt", "")
                     prompt = raw_prompt[0] if isinstance(raw_prompt, list) else str(raw_prompt)
                     include_global = bool(data.get("include_global", True))
+                    recall_on_short = bool(data.get("recall_on_short", getattr(engine.args, "kv_recall_on_short", False)))
                     req_id = f"cmpl-{int(time.time() * 1000)}"
                     if stream:
                         gen_iter = engine.stream_generate_text(
@@ -3715,6 +3800,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             consolidate=consolidate,
                             session_id=data.get("session_id"),
                             include_global=include_global,
+                            recall_on_short=recall_on_short,
                         )
                         self._send_sse_stream(req_id, req_model, False, gen_iter)
                     else:
@@ -3729,6 +3815,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             consolidate=consolidate,
                             session_id=data.get("session_id"),
                             include_global=include_global,
+                            recall_on_short=recall_on_short,
                         )
                         self._send_json(
                             200,
@@ -3873,6 +3960,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv_backing_dir", type=str, default=None, help="Optional disk-mmap backing directory for evicted KV shelves")
     parser.add_argument("--kv_paging_mode", type=str, default="kv", choices=["kv", "text_fallback"], help="KV paging mode ('kv' or 'text_fallback')")
     parser.add_argument("--kv_recall_band", type=int, default=1536, help="Reserved KV-cache recall slot band size in tokens (default: 1536)")
+    parser.add_argument("--kv_recall_on_short", action=argparse.BooleanOptionalAction, default=False, help="Allow shelf recall on short/non-overflow prompts (default: False)")
     parser.add_argument("--kv_evict_block", type=int, default=2048, help="Coarse block size (tokens, aligned to chunk_size) for middle KV eviction (default: 2048)")
     parser.add_argument("--kv_block_routing", action=argparse.BooleanOptionalAction, default=True, help="Enable per-layer Quest/InfLLM block-key routing when supported by llama.dll")
     parser.add_argument("--kv_block_top_k", type=int, default=64, help="Top-K off-window shelves selected per decode step by block-key router (default: 64)")

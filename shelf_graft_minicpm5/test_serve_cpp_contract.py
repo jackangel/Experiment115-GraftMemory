@@ -48,7 +48,14 @@ if "hierarchical_memory" not in sys.modules:
     sys.modules["hierarchical_memory"] = hm_stub
 
 from shelf_graft_minicpm5.self_modifying_weights import SelfModifyingWeightLayer
-from shelf_graft_minicpm5.serve_cpp import ActiveKVState, MiniCPM5ShelfGraftEngine, make_handler
+from shelf_graft_minicpm5.serve_cpp import (
+    ActiveKVState,
+    MiniCPM5ShelfGraftEngine,
+    apply_thinking_level_args,
+    build_arg_parser,
+    make_handler,
+    resolve_thinking_level,
+)
 
 
 class _FakeWeightsEngine:
@@ -599,6 +606,587 @@ class BlockRoutingContractTests(unittest.TestCase):
         self.assertEqual(len(import_calls), 1)
         self.assertEqual(import_calls[0][1], 256)
         self.assertEqual(import_calls[0][3], 256 - 128)
+
+
+class ThinkingLevelContractTests(unittest.TestCase):
+    def test_resolve_thinking_level_presets(self):
+        self.assertEqual(resolve_thinking_level("off"), (True, 0))
+        self.assertEqual(resolve_thinking_level("none"), (True, 0))
+        self.assertEqual(resolve_thinking_level("minimal"), (True, 0))
+        self.assertEqual(resolve_thinking_level("LOW"), (False, 256))
+        self.assertEqual(resolve_thinking_level("medium"), (False, 768))
+        self.assertEqual(resolve_thinking_level("high"), (False, 2048))
+        self.assertEqual(resolve_thinking_level("unlimited"), (False, 0))
+        self.assertIsNone(resolve_thinking_level(None))
+        self.assertIsNone(resolve_thinking_level(""))
+        self.assertIsNone(resolve_thinking_level("unknown"))
+
+    def test_cli_thinking_level_parsing_and_overrides(self):
+        parser = build_arg_parser()
+        base = ["--gguf_path", "m.gguf", "--shelf_bank", "s.pt"]
+
+        cases = [
+            ("off", True, 0),
+            ("low", False, 256),
+            ("medium", False, 768),
+            ("high", False, 2048),
+            ("unlimited", False, 0),
+        ]
+        for level, exp_skip, exp_budget in cases:
+            # Verify --thinking_level overrides --skip_thinking / --max_think_tokens
+            args = parser.parse_args(
+                base + ["--skip_thinking", "--max_think_tokens", "999", "--thinking_level", level]
+            )
+            apply_thinking_level_args(args)
+            self.assertEqual(args.thinking_level, level)
+            self.assertIs(args.skip_thinking, exp_skip)
+            self.assertEqual(args.max_think_tokens, exp_budget)
+
+        # Without --thinking_level, explicit flags are preserved
+        args_default = parser.parse_args(base + ["--no-skip_thinking", "--max_think_tokens", "1024"])
+        apply_thinking_level_args(args_default)
+        self.assertIsNone(args_default.thinking_level)
+        self.assertIs(args_default.skip_thinking, False)
+        self.assertEqual(args_default.max_think_tokens, 1024)
+
+    def test_per_request_thinking_level_and_reasoning_effort_override(self):
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.model_id = "fake-minicpm5"
+        engine.chat_format = "qwen4"
+        engine.self_weights = None
+        engine.args = types.SimpleNamespace(
+            default_max_tokens=128,
+            auto_consolidate=False,
+            skip_thinking=True,
+            max_think_tokens=0,
+            thinking_level="off",
+        )
+        captured = []
+        engine._format_chat_prompt = lambda messages, tools=None, skip_thinking=False: (
+            captured.append(("prompt", skip_thinking)),
+            "prompt",
+        )[1]
+        engine.generate_text = lambda **kwargs: (
+            captured.append(("gen", kwargs.get("max_think_tokens_override"))),
+            {
+                "text": "ok",
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "finish_reason": "stop",
+                "virtual_context_tokens": 10,
+                "active_shelves": 0,
+                "shelves_added": 0,
+            },
+        )[1]
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            for payload, exp_skip, exp_override in [
+                ({"messages": [{"role": "user", "content": "hi"}], "thinking_level": "medium"}, False, 768),
+                ({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"}, False, 2048),
+                ({"messages": [{"role": "user", "content": "hi"}], "thinking_level": "unlimited"}, False, 0),
+                ({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "minimal"}, True, 0),
+            ]:
+                captured.clear()
+                req = urllib.request.Request(
+                    f"{base_url}/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(captured, [("prompt", exp_skip), ("gen", exp_override)])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class Qwen4ContractTests(unittest.TestCase):
+    def test_cli_parser_defines_chat_format_and_n_seq_max_flags(self):
+        serve_path = os.path.join(_THIS_DIR, "serve_cpp.py")
+        with open(serve_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"--chat_format"', src)
+        self.assertIn('choices=["auto", "minicpm5", "qwen4"]', src)
+        self.assertIn('"--n_seq_max"', src)
+        self.assertIn("default=1", src)
+
+    def test_resolve_chat_format_auto_detection(self):
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "auto",
+                {"general.architecture": "qwen4exp", "tokenizer.chat_template": "{{ messages }}"},
+            ),
+            "qwen4",
+        )
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "auto",
+                {"general.architecture": "qwen4"},
+            ),
+            "qwen4",
+        )
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "auto",
+                {"general.architecture": "minicpm5_moe"},
+            ),
+            "minicpm5",
+        )
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "auto",
+                {"general.architecture": "nanbeige"},
+            ),
+            "minicpm5",
+        )
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "minicpm5",
+                {"general.architecture": "qwen4exp"},
+            ),
+            "minicpm5",
+        )
+        self.assertEqual(
+            MiniCPM5ShelfGraftEngine._resolve_chat_format(
+                "qwen4",
+                {"general.architecture": "minicpm5_moe"},
+            ),
+            "qwen4",
+        )
+
+    def test_qwen4_prompt_formatting_jinja_and_fallback_preserve_minicpm5(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Read foo.py"},
+            {
+                "role": "assistant",
+                "content": "<think>\nChecking file\n</think>\n",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path": "foo.py"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "name": "read_file", "tool_call_id": "call_1", "content": "print(1)"},
+        ]
+
+        # Fallback path (no Jinja template)
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.chat_format = "qwen4"
+        engine._chat_template_str = None
+        engine._jinja_warned = False
+
+        rendered_think = engine._format_chat_prompt(messages, tools=tools, skip_thinking=False)
+        self.assertIn("<|im_start|>system\nYou are helpful.", rendered_think)
+        self.assertIn("<|im_end|>", rendered_think)
+        self.assertIn("<tool_call>\n<function=read_file>\n<parameter=path>\nfoo.py\n</parameter>\n</function>\n</tool_call>", rendered_think)
+        self.assertIn("<|im_start|>user\n<tool_response>\nprint(1)\n</tool_response><|im_end|>", rendered_think)
+        self.assertTrue(rendered_think.endswith("<|im_start|>assistant\n<think>\n"))
+
+        rendered_no_think = engine._format_chat_prompt(messages, tools=tools, skip_thinking=True)
+        self.assertTrue(rendered_no_think.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+
+        # Mock Jinja template path
+        engine._chat_template_str = (
+            "{%- for m in messages -%}"
+            "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}"
+            "{%- endif -%}"
+        )
+        jinja_rendered = engine._format_chat_prompt(messages, tools=tools, skip_thinking=False)
+        self.assertIn("<|im_start|>system\nYou are helpful.<|im_end|>", jinja_rendered)
+        self.assertIn("<|im_start|>tool\nprint(1)<|im_end|>", jinja_rendered)
+        self.assertTrue(jinja_rendered.endswith("<|im_start|>assistant\n<think>\n"))
+
+        # MiniCPM5 formatting remains intact
+        engine.chat_format = "minicpm5"
+        mc_rendered = engine._format_chat_prompt(messages, tools=tools, skip_thinking=False)
+        self.assertIn('<function name="read_file"><param name="path">foo.py</param></function>', mc_rendered)
+        self.assertIn("<|im_start|>user\n<tool_response>\nprint(1)\n</tool_response><|im_end|>", mc_rendered)
+
+    def test_qwen4_parse_tool_calls_xml_and_json_with_schema_coercion(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+
+        raw_xml = (
+            "Let me check that.\n"
+            "<tool_call>\n"
+            "<function=read_file>\n"
+            "<parameter=path>\n12345\n</parameter>\n"
+            "<parameter=start_line>\n42\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        clean_xml, calls_xml = MiniCPM5ShelfGraftEngine._parse_tool_calls(
+            raw_xml, tools=tools, chat_format="qwen4"
+        )
+        self.assertEqual(clean_xml, "Let me check that.")
+        self.assertEqual(len(calls_xml), 1)
+        self.assertEqual(calls_xml[0]["function"]["name"], "read_file")
+        args_xml = json.loads(calls_xml[0]["function"]["arguments"])
+        self.assertIsInstance(args_xml["path"], str)
+        self.assertEqual(args_xml["path"], "12345")
+        self.assertEqual(args_xml["start_line"], 42)
+
+        raw_json = (
+            '<tool_call>{"name": "read_file", "arguments": {"path": "987", "start_line": "17"}}</tool_call>'
+        )
+        clean_json, calls_json = MiniCPM5ShelfGraftEngine._parse_tool_calls(
+            raw_json, tools=tools, chat_format="qwen4"
+        )
+        self.assertEqual(clean_json, "")
+        self.assertEqual(len(calls_json), 1)
+        args_json = json.loads(calls_json[0]["function"]["arguments"])
+        self.assertEqual(args_json["path"], "987")
+        self.assertEqual(args_json["start_line"], 17)
+
+    def test_qwen4_inject_working_memory_and_find_sys_end(self):
+        prompt = (
+            "<|im_start|>system\nSTATIC SYSTEM + TOOLS<|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\nresult\n</tool_response><|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n"
+        )
+        injected = MiniCPM5ShelfGraftEngine._inject_working_memory(
+            prompt, "[Working Memory: qwen4 = ok]\n"
+        )
+        self.assertTrue(
+            injected.startswith("<|im_start|>system\nSTATIC SYSTEM + TOOLS<|im_end|>\n")
+        )
+        self.assertIn(
+            "<|im_start|>system\n<working_memory>\n[Working Memory: qwen4 = ok]\n</working_memory><|im_end|>\n<|im_start|>user\n<tool_response>",
+            injected,
+        )
+
+        # _find_sys_end should pin up to the 2nd <|im_end|> token when available
+        im_end_id = 248046
+        tokens = [1, 2, 3, im_end_id, 4, 5, im_end_id, 6, 7, 8]
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.llm = types.SimpleNamespace(tokenize=lambda b, add_bos=False, special=True: [im_end_id])
+        self.assertEqual(engine._find_sys_end(tokens, max_keep=512), 7)
+
+    def test_hybrid_recurrent_partial_seq_rm_falls_back_to_full_reset(self):
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.sidecar = None
+        engine.self_weights = None
+        engine.kv_block_routing = False
+        engine._configure_block_routing = lambda ctx_ptr, sys_end=0: None
+        engine._set_embeddings = lambda ctx_ptr, enabled: None
+        engine._find_sys_end = lambda toks, max_keep: 4
+        engine._split_stable_and_ephemeral = lambda full_toks, sys_end: (full_toks[sys_end:-2], full_toks[-2:])
+
+        seq_rm_calls = []
+        decoded_batches = []
+
+        def fake_seq_rm(ctx_ptr, seq_id, p0, p1):
+            seq_rm_calls.append((seq_id, p0, p1))
+            return p0 == -1
+
+        def fake_decode_tokens(ctx_ptr, tokens, start_pos, seq_id=0, n_batch=512, logits_last_only=False):
+            decoded_batches.append((start_pos, list(tokens)))
+            return 0
+
+        engine.kv_lib = types.SimpleNamespace(
+            seq_rm=fake_seq_rm,
+            decode_tokens=fake_decode_tokens,
+        )
+
+        # Existing KV state has sys=[1,2,3,4], history=[10,11,12], ephemeral=[20,21]
+        kv_state = ActiveKVState(
+            session_id="sess-hybrid",
+            active_tokens=[1, 2, 3, 4, 10, 11, 12, 20, 21],
+            sys_end=4,
+            history_len=3,
+            recall_len=0,
+        )
+        # New prompt diverges in history at pos 6 (12 -> 99) and has new ephemeral [30, 31]
+        full_toks = [1, 2, 3, 4, 10, 11, 99, 30, 31]
+
+        delta, v_off = engine._prepare_kv_for_prompt(
+            ctx_ptr=object(),
+            kv_state=kv_state,
+            full_toks=full_toks,
+            max_keep=512,
+            use_shelf_bank=False,
+        )
+
+        self.assertEqual(delta, len(full_toks))
+        self.assertEqual(v_off, 0)
+        self.assertEqual(kv_state.active_tokens, full_toks)
+        self.assertEqual(kv_state.history_len, 3)
+        self.assertEqual(seq_rm_calls, [(0, 6, -1), (0, -1, -1)])
+        self.assertEqual(decoded_batches, [(0, [1, 2, 3, 4, 10, 11, 99]), (7, [30, 31])])
+
+    def test_evict_middle_kv_chunk_window_slide_unsupported_archives_and_reprefills(self):
+        import ctypes
+
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.n_vocab = 32000
+        engine.max_active_tokens = 1024
+        engine.kv_block_routing = False
+        engine.args = types.SimpleNamespace(kv_evict_block=64)
+        engine.llm = types.SimpleNamespace(_ctx=types.SimpleNamespace(ctx=ctypes.c_void_p(0x1234)))
+
+        set_emb_calls = []
+        engine._set_embeddings = lambda ctx_ptr, enabled: set_emb_calls.append(enabled)
+
+        seq_rm_calls = []
+        decoded_batches = []
+        stored_kv = {}
+
+        engine.kv_lib = types.SimpleNamespace(
+            has_block_routing=False,
+            export_range=lambda ctx, seq, p0, p1: b"KV_BYTES" * 8,
+            window_slide=lambda ctx, seq, p0, p1: -3,
+            seq_rm=lambda ctx, seq, p0, p1: (seq_rm_calls.append((seq, p0, p1)), True)[1],
+            decode_tokens=lambda ctx, tokens, start_pos, seq_id=0, n_batch=512, logits_last_only=False: (
+                decoded_batches.append((start_pos, list(tokens), seq_id, n_batch, logits_last_only)),
+                0,
+            )[1],
+        )
+        engine.shelf_bank = types.SimpleNamespace(
+            chunk_size=64,
+            d_key=32,
+            has_block_keys=False,
+            add_shelves=lambda key, tok, overwrite_oldest=True, session_id="", chunk_group_id=-1: 7,
+        )
+        engine.kv_store = types.SimpleNamespace(
+            put=lambda **kw: stored_kv.__setitem__(
+                kw["shelf_id"], (kw["kv_bytes"], kw["orig_p0"], kw["orig_p1"], kw["n_tokens"])
+            ),
+        )
+
+        sys_tokens = [100] * 128
+        evict_tokens = list(range(1000, 1064))
+        tail_tokens = list(range(2000, 2192))
+        kv_state = ActiveKVState(
+            active_tokens=sys_tokens + evict_tokens + tail_tokens,
+            sys_end=128,
+            session_id="sess-evict-fallback",
+        )
+
+        ok = engine._evict_middle_kv_chunk(
+            engine.llm._ctx.ctx, kv_state, max_keep=512, use_shelf_bank=True
+        )
+        self.assertTrue(ok)
+        self.assertIn(7, stored_kv)
+        self.assertEqual(stored_kv[7][1:], (128, 192, 64))
+        self.assertEqual(kv_state.evicted_ranges, [(7, 128, 192)])
+        self.assertEqual(seq_rm_calls, [(0, -1, -1)])
+        self.assertEqual(set_emb_calls, [False])
+        expected_kept = sys_tokens + tail_tokens
+        self.assertEqual(decoded_batches, [(0, expected_kept, 0, len(expected_kept), True)])
+        self.assertEqual(kv_state.active_tokens, expected_kept)
+
+
+class ReasoningContentContractTests(unittest.TestCase):
+    def _make_reasoning_engine(self, non_stream_raw="step 1\n</think>\n\nHello!", stream_pieces=None):
+        engine = MiniCPM5ShelfGraftEngine.__new__(MiniCPM5ShelfGraftEngine)
+        engine.lock = threading.RLock()
+        engine.sessions = {}
+        engine.model_id = "fake-qwen4"
+        engine.chat_format = "qwen4"
+        engine._chat_template_str = None
+        engine._jinja_warned = False
+        engine.self_weights = None
+        engine.reasoning_bank = None
+        engine.shelf_bank = types.SimpleNamespace(num_shelves=0)
+        engine.args = types.SimpleNamespace(
+            default_max_tokens=128,
+            auto_consolidate=False,
+            skip_thinking=False,
+            max_think_tokens=0,
+            thinking_level="high",
+            repeat_penalty=1.0,
+        )
+        engine._use_kv_paging = lambda: False
+        engine._split_virtual_context = lambda full_toks, use_shelf_bank: (
+            full_toks,
+            None,
+            len(full_toks),
+            0,
+        )
+        engine._build_logits_processor = lambda *args, **kwargs: None
+
+        state = {"non_stream_raw": non_stream_raw, "stream_pieces": list(stream_pieces or [])}
+
+        def _create_completion(**kwargs):
+            if kwargs.get("stream"):
+                def _gen():
+                    for piece in state["stream_pieces"]:
+                        yield {"choices": [{"text": piece, "finish_reason": None}]}
+                    yield {"choices": [{"text": "", "finish_reason": "stop"}]}
+
+                return _gen()
+            return {
+                "choices": [{"text": state["non_stream_raw"], "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 5},
+            }
+
+        engine.llm = types.SimpleNamespace(
+            tokenize=lambda b, add_bos=True, special=True: [1, 2, 3],
+            create_completion=_create_completion,
+        )
+        return engine, state
+
+    def _start_server(self, engine):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+        server.daemon_threads = True
+        port = server.server_address[1]
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{port}"
+
+    def _stop_server(self, server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    def _post_json(self, base_url, path, payload):
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connection": "close"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def _post_sse(self, base_url, path, payload):
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connection": "close"},
+            method="POST",
+        )
+        events = []
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+            for raw_line in resp:
+                line = raw_line.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                data_str = line[len("data: "):]
+                if data_str == "[DONE]":
+                    break
+                events.append(json.loads(data_str))
+        return events
+
+    def test_non_streaming_reasoning_content_enabled_and_disabled(self):
+        engine, state = self._make_reasoning_engine(non_stream_raw="step 1\n</think>\n\nHello!")
+        server, thread, base_url = self._start_server(engine)
+        try:
+            code, body = self._post_json(
+                base_url,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "stream": False},
+            )
+            self.assertEqual(code, 200)
+            msg = body["choices"][0]["message"]
+            self.assertEqual(msg["reasoning_content"], "step 1")
+            self.assertEqual(msg["content"], "Hello!")
+            self.assertNotIn("<think>", msg["content"])
+            self.assertNotIn("</think>", msg["content"])
+
+            state["non_stream_raw"] = "Hello!"
+            code2, body2 = self._post_json(
+                base_url,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                    "enable_thinking": False,
+                },
+            )
+            self.assertEqual(code2, 200)
+            msg2 = body2["choices"][0]["message"]
+            self.assertEqual(msg2["content"], "Hello!")
+            self.assertFalse(msg2.get("reasoning_content"))
+        finally:
+            self._stop_server(server, thread)
+
+    def test_streaming_sse_delta_reasoning_content_and_mid_thought_eof(self):
+        engine, state = self._make_reasoning_engine(
+            stream_pieces=["step ", "1\n</think>\n\nHello", "!"]
+        )
+        server, thread, base_url = self._start_server(engine)
+        try:
+            events = self._post_sse(
+                base_url,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            )
+            reasoning_parts = []
+            content_parts = []
+            for ev in events:
+                delta = ev["choices"][0].get("delta", {})
+                if "reasoning_content" in delta:
+                    reasoning_parts.append(delta["reasoning_content"])
+                if "content" in delta and delta["content"] is not None:
+                    self.assertNotIn("<think>", delta["content"])
+                    self.assertNotIn("</think>", delta["content"])
+                    content_parts.append(delta["content"])
+
+            self.assertEqual("".join(reasoning_parts), "step 1\n")
+            self.assertEqual("".join(content_parts), "Hello!")
+
+            state["stream_pieces"] = ["partial ", "thought without close"]
+            events_eof = self._post_sse(
+                base_url,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            )
+            eof_reasoning = []
+            eof_content = []
+            for ev in events_eof:
+                delta = ev["choices"][0].get("delta", {})
+                if "reasoning_content" in delta:
+                    eof_reasoning.append(delta["reasoning_content"])
+                if "content" in delta and delta["content"] is not None:
+                    eof_content.append(delta["content"])
+
+            self.assertEqual("".join(eof_reasoning), "partial thought without close")
+            self.assertEqual("".join(eof_content), "")
+        finally:
+            self._stop_server(server, thread)
 
 
 if __name__ == "__main__":

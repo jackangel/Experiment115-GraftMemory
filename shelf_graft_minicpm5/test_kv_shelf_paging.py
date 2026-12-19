@@ -882,7 +882,28 @@ class IncrementalKVOrchestrationTests(unittest.TestCase):
         ephemeral_tail = [8800, 8801, 8802]
         full_toks = pinned_sys + stable_history + ephemeral_tail
 
-        # Arm B: use_shelf_bank=True, include_global=True on empty ActiveKVState
+        # Arm A (default): recall_on_short=False on short prompt (len < max_keep=1024)
+        # should NOT inject global shelves on an empty ActiveKVState.
+        kv_state_default = ActiveKVState(session_id="fresh_sess_default")
+        engine._prepare_kv_for_prompt(
+            ctx_ptr,
+            kv_state_default,
+            full_toks,
+            max_keep=1024,
+            use_shelf_bank=True,
+            include_global=True,
+        )
+        self.assertEqual(kv_state_default.recall_len, 0)
+        self.assertEqual(kv_state_default.recall_shelf_ids, [])
+        self.assertEqual(kv_state_default.last_text_fallbacks, 0)
+        self.assertEqual(len(engine.kv_lib.decode_calls), 2)
+        self.assertEqual(engine.kv_lib.decode_calls[0][0], pinned_sys + stable_history)
+        self.assertEqual(engine.kv_lib.decode_calls[0][1], 0)
+        self.assertEqual(engine.kv_lib.decode_calls[1][0], ephemeral_tail)
+        self.assertEqual(engine.kv_lib.decode_calls[1][1], len(pinned_sys) + len(stable_history))
+
+        # Arm B: use_shelf_bank=True, include_global=True, recall_on_short=True on empty ActiveKVState
+        engine.kv_lib.decode_calls.clear()
         kv_state = ActiveKVState(session_id="fresh_sess")
         engine._prepare_kv_for_prompt(
             ctx_ptr,
@@ -891,6 +912,7 @@ class IncrementalKVOrchestrationTests(unittest.TestCase):
             max_keep=1024,
             use_shelf_bank=True,
             include_global=True,
+            recall_on_short=True,
         )
 
         self.assertGreater(kv_state.recall_len, 0)
@@ -926,6 +948,12 @@ class IncrementalKVOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(engine.kv_lib.decode_calls), 2)
         self.assertEqual(engine.kv_lib.decode_calls[0][1], 0)
         self.assertEqual(engine.kv_lib.decode_calls[1][1], len(pinned_sys) + len(stable_history))
+
+    def test_find_sys_end_past_18k_tokens(self):
+        engine = _make_orchestration_engine(chunk_size=64, kv_recall_band=256)
+        tokens = [100] * 30000
+        tokens[29000] = _MockLlama.IM_END_ID
+        self.assertEqual(engine._find_sys_end(tokens, max_keep=122880), 29001)
 
 
 class BlockKeyRoutingTests(unittest.TestCase):
