@@ -327,6 +327,7 @@ class ExternalShelfBank:
         q_per_layer: torch.Tensor,
         top_k: int = 16,
         session_id: Optional[str] = None,
+        include_global: bool = False,
     ) -> List[Tuple[int, float]]:
         """
         Python-side Quest-style block-key scoring:
@@ -380,10 +381,16 @@ class ExternalShelfBank:
             all_scores[st:en] = chunk_scores
 
         if session_id is not None:
-            mask = torch.tensor(
-                [self.shelf_sessions[i] == session_id for i in range(N)],
-                dtype=torch.bool,
-            )
+            if include_global:
+                mask = torch.tensor(
+                    [self.shelf_sessions[i] == session_id or self.shelf_sessions[i] == "" for i in range(N)],
+                    dtype=torch.bool,
+                )
+            else:
+                mask = torch.tensor(
+                    [self.shelf_sessions[i] == session_id for i in range(N)],
+                    dtype=torch.bool,
+                )
             if not bool(mask.any()):
                 return []
             all_scores = all_scores.masked_fill(~mask, float("-inf"))
@@ -696,13 +703,19 @@ class ExternalShelfBank:
             self._gpu_tokens[start:N].copy_(new_slice.to(device=device, dtype=torch.int32, non_blocking=True))
             self._gpu_tokens_valid_count = N
 
-    def get_session_mask(self, session_id: str) -> torch.Tensor:
+    def get_session_mask(self, session_id: str, include_global: bool = False) -> torch.Tensor:
         """
         Returns a boolean CPU tensor of shape `[num_shelves]` where True
-        indicates the shelf belongs to `session_id`.
+        indicates the shelf belongs to `session_id` (or global `""` when
+        `include_global=True`).
         """
         if self.num_shelves == 0:
             return torch.zeros((0,), dtype=torch.bool)
+        if include_global:
+            return torch.tensor(
+                [self.shelf_sessions[i] == session_id or self.shelf_sessions[i] == "" for i in range(self.num_shelves)],
+                dtype=torch.bool,
+            )
         return torch.tensor(
             [self.shelf_sessions[i] == session_id for i in range(self.num_shelves)],
             dtype=torch.bool,
@@ -753,6 +766,7 @@ class ExternalShelfBank:
         top_k: int = 4,
         gpu_chunk_transfer: bool = True,
         session_id: Optional[str] = None,
+        include_global: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """
         Searches external memory for the most relevant knowledge shelves.
@@ -761,7 +775,10 @@ class ExternalShelfBank:
             top_k: number of candidate shelves to retrieve
             gpu_chunk_transfer: whether to transfer retrieved token shelves directly to query.device
             session_id: optional session filter; when provided, only shelves belonging
-                to `session_id` are eligible for retrieval
+                to `session_id` (and global `""` shelves when `include_global=True`) are
+                eligible for retrieval
+            include_global: when True and `session_id` is provided, also include global
+                (`""`) shelves alongside `session_id` shelves
         Returns:
             scores: [B, T_or_heads, actual_k] cosine similarity scores
             shelf_indices: [B, T_or_heads, actual_k] retrieved shelf IDs
@@ -778,7 +795,13 @@ class ExternalShelfBank:
 
         valid_idx_list: Optional[List[int]] = None
         if session_id is not None:
-            valid_idx_list = [i for i in range(self.num_shelves) if self.shelf_sessions[i] == session_id]
+            if include_global:
+                valid_idx_list = [
+                    i for i in range(self.num_shelves)
+                    if self.shelf_sessions[i] == session_id or self.shelf_sessions[i] == ""
+                ]
+            else:
+                valid_idx_list = [i for i in range(self.num_shelves) if self.shelf_sessions[i] == session_id]
             if not valid_idx_list:
                 dev = query.device
                 sh = query.shape[:-1] + (0,)

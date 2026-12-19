@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import select
+import socket
 import sys
 import threading
 import time
@@ -50,6 +52,10 @@ from loop_breaker import LoopBreaker
 from reasoning_bank import ReasoningBank
 from self_modifying_weights import SelfModifyingWeightLayer
 from symbolic_memory import SymbolicWorkingMemory
+
+
+class _RequestCancelledError(Exception):
+    pass
 
 
 @dataclass
@@ -130,17 +136,69 @@ class MiniCPM5ShelfGraftEngine:
             f"(n_gpu_layers={args.n_gpu_layers}, n_ctx={args.max_active_tokens})...",
             flush=True,
         )
-        self.llm = Llama(
-            model_path=args.gguf_path,
-            n_gpu_layers=args.n_gpu_layers,
-            n_ctx=args.max_active_tokens,
-            n_threads=args.n_threads,
-            embedding=True,
-            flash_attn=args.flash_attn,
-            verbose=False,
-        )
+        tensor_split: Optional[List[float]] = None
+        raw_split = getattr(args, "tensor_split", None)
+        if raw_split:
+            tensor_split = [float(x.strip()) for x in str(raw_split).split(",") if x.strip()]
+        if tensor_split:
+            print(f"[*] Multi-GPU tensor_split={tensor_split}", flush=True)
+
+        kv_type_map = {"f16": None, "q8_0": 8, "q4_0": 2}
+        kv_type_id = kv_type_map.get(str(getattr(args, "kv_type", "f16")).lower())
+
+        llama_kwargs: Dict[str, Any] = {
+            "model_path": args.gguf_path,
+            "n_gpu_layers": args.n_gpu_layers,
+            "n_ctx": args.max_active_tokens,
+            "n_threads": args.n_threads,
+            "embedding": True,
+            "flash_attn": args.flash_attn,
+            "verbose": False,
+        }
+        if kv_type_id is not None:
+            llama_kwargs["type_k"] = kv_type_id
+            llama_kwargs["type_v"] = kv_type_id
+        if tensor_split:
+            llama_kwargs["tensor_split"] = tensor_split
+        _n_seq_max = int(getattr(args, "n_seq_max", 1))
+        if _n_seq_max > 0:
+            import llama_cpp._internals as _li
+
+            _orig_init_from_model = _li.llama_cpp.llama_init_from_model
+
+            def _capped_init_from_model(model, params):
+                params.n_seq_max = max(1, _n_seq_max)
+                return _orig_init_from_model(model, params)
+
+            _li.llama_cpp.llama_init_from_model = _capped_init_from_model
+            try:
+                self.llm = Llama(**llama_kwargs)
+            finally:
+                _li.llama_cpp.llama_init_from_model = _orig_init_from_model
+        else:
+            self.llm = Llama(**llama_kwargs)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_device(self.device)
         self.n_embd = int(self.llm.n_embd())
         self.n_vocab = int(self.llm.n_vocab())
+
+        _meta = getattr(self.llm, "metadata", None) or {}
+        self.chat_format = self._resolve_chat_format(
+            getattr(args, "chat_format", "auto"),
+            _meta,
+            served_model_name=getattr(args, "served_model_name", "") or "",
+            gguf_path=getattr(args, "gguf_path", "") or "",
+        )
+        raw_tpl = _meta.get("tokenizer.chat_template")
+        self._chat_template_str: Optional[str] = (
+            str(raw_tpl) if isinstance(raw_tpl, str) and raw_tpl.strip() else None
+        )
+        self._jinja_warned = False
+        print(
+            f"[*] Chat format resolved to '{self.chat_format}' "
+            f"(jinja_template={'yes' if self._chat_template_str else 'no'})",
+            flush=True,
+        )
 
         self.sidecar = CppHiddenStateGraft(
             n_embd=self.n_embd,
@@ -547,7 +605,7 @@ class MiniCPM5ShelfGraftEngine:
                         if "<|im_end|>" in self.llm.detokenize(q_src[-cut:]).decode("utf-8", errors="ignore"):
                             q_src = q_src[:-cut]
                             break
-                # Strip [Ephemeral Turn Context ...] metadata if present
+                # Strip [Ephemeral Turn Context ...] (which can exceed 1000+ tokens when ProgressLedger is full)
                 # and extract the query from the latest meaningful assistant/user context.
                 eph_tail = self.llm.detokenize(q_src[-min(2048, len(q_src)):]).decode("utf-8", errors="ignore")
                 if "[Ephemeral Turn Context" in eph_tail:
@@ -688,7 +746,13 @@ class MiniCPM5ShelfGraftEngine:
         use_shelf_bank: bool,
         use_reasoning_bank: bool,
         allow_copy_bias: bool = True,
+        max_think_tokens_override: Optional[int] = None,
     ):
+        effective_max_think_tokens = (
+            self.args.max_think_tokens
+            if max_think_tokens_override is None
+            else max_think_tokens_override
+        )
         state = {
             "cand_flat": None,
             "sim_weight": 0.0,
@@ -875,8 +939,8 @@ class MiniCPM5ShelfGraftEngine:
             if state["in_think"]:
                 state["think_steps"] += 1
                 if (
-                    self.args.max_think_tokens > 0
-                    and state["think_steps"] >= self.args.max_think_tokens
+                    effective_max_think_tokens > 0
+                    and state["think_steps"] >= effective_max_think_tokens
                     and think_close_id is not None
                     and 0 < think_close_id < len(scores)
                 ):
@@ -887,6 +951,28 @@ class MiniCPM5ShelfGraftEngine:
 
         _processor._state = state
         return _processor
+
+    @staticmethod
+    def _resolve_chat_format(
+        chat_format_arg: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+        served_model_name: str = "",
+        gguf_path: str = "",
+    ) -> str:
+        explicit = str(chat_format_arg or "auto").strip().lower()
+        if explicit in ("qwen4", "minicpm5"):
+            return explicit
+        meta = metadata or {}
+        arch = str(meta.get("general.architecture", "") or "").strip().lower()
+        has_template = bool(meta.get("tokenizer.chat_template"))
+        name_hint = f"{served_model_name or ''} {gguf_path or ''}".lower()
+        if arch.startswith("qwen4"):
+            return "qwen4"
+        if arch.startswith("qwen") and (has_template or "qwen4" in name_hint or "qwen-4" in name_hint):
+            return "qwen4"
+        if not arch and ("qwen4" in name_hint or "qwen-4" in name_hint):
+            return "qwen4"
+        return "minicpm5"
 
     @staticmethod
     def _extract_content(raw_content: Any) -> str:
@@ -920,7 +1006,207 @@ class MiniCPM5ShelfGraftEngine:
         parts.append("</function>")
         return "".join(parts)
 
+    @staticmethod
+    def _format_tool_call_qwen4(tc: Dict[str, Any]) -> str:
+        fn = tc.get("function", tc)
+        name = fn.get("name", "")
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except Exception:
+                args = {"raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        parts = ["<tool_call>", f"<function={name}>"]
+        for k, v in args.items():
+            v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            parts.append(f"<parameter={k}>\n{v_str}\n</parameter>")
+        parts.append("</function>")
+        parts.append("</tool_call>")
+        return "\n".join(parts)
+
+    def _normalize_qwen4_messages(self, messages: list) -> List[Dict[str, Any]]:
+        norm: List[Dict[str, Any]] = []
+        for m in messages:
+            role = m.get("role", "user")
+            content = self._extract_content(m.get("content"))
+            item: Dict[str, Any] = {"role": role, "content": content}
+            if role == "assistant":
+                reasoning_content = m.get("reasoning_content")
+                if not isinstance(reasoning_content, str):
+                    reasoning_content = ""
+                    if "</think>" in content:
+                        reasoning_content = (
+                            content.split("</think>", 1)[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
+                        )
+                        content = content.split("</think>", 1)[1].strip()
+                    elif "<think>" in content:
+                        before_t, after_t = content.split("<think>", 1)
+                        reasoning_content = after_t.lstrip("\n")
+                        content = before_t.strip()
+                item["content"] = content.strip()
+                if reasoning_content.strip():
+                    item["reasoning_content"] = reasoning_content.strip()
+                raw_tcs = m.get("tool_calls") or []
+                if raw_tcs:
+                    norm_tcs = []
+                    for tc in raw_tcs:
+                        fn = tc.get("function", tc)
+                        fn_name = fn.get("name", "")
+                        fn_args = fn.get("arguments", {})
+                        if isinstance(fn_args, str):
+                            try:
+                                parsed_args = json.loads(fn_args) if fn_args.strip() else {}
+                                if isinstance(parsed_args, dict):
+                                    fn_args = parsed_args
+                            except Exception:
+                                pass
+                        norm_tcs.append(
+                            {
+                                "id": tc.get("id", ""),
+                                "type": tc.get("type", "function"),
+                                "function": {"name": fn_name, "arguments": fn_args},
+                            }
+                        )
+                    item["tool_calls"] = norm_tcs
+            elif role == "tool":
+                if m.get("name"):
+                    item["name"] = m["name"]
+                if m.get("tool_call_id"):
+                    item["tool_call_id"] = m["tool_call_id"]
+            norm.append(item)
+        return norm
+
+    def _format_chat_prompt_qwen4_fallback(
+        self, messages: list, tools: Optional[list] = None, skip_thinking: bool = False
+    ) -> str:
+        tools_block = ""
+        if tools:
+            tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+            tools_block = (
+                "# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                f"<tools>\n{tool_lines}\n</tools>\n\n"
+                "For each function call, return a function call within <tool_call></tool_call> XML tags:\n"
+                "<tool_call>\n"
+                "<function=example_function>\n"
+                "<parameter=example_param>\n"
+                "example_value\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>"
+            )
+
+        parts: List[str] = []
+        has_system = any(m.get("role") == "system" for m in messages)
+        attached_tools = False
+        if not has_system and tools_block:
+            parts.append(f"<|im_start|>system\n{tools_block}<|im_end|>")
+            attached_tools = True
+
+        i = 0
+        while i < len(messages):
+            m = messages[i]
+            role = m.get("role", "user")
+            content = self._extract_content(m.get("content"))
+
+            if role == "system":
+                if not attached_tools and tools_block:
+                    if "<tool_def_sep>" in content:
+                        sys_txt = content.replace("<tool_def_sep>", tools_block)
+                    else:
+                        sys_txt = f"{content}\n\n{tools_block}"
+                else:
+                    sys_txt = content
+                attached_tools = True
+                parts.append(f"<|im_start|>system\n{sys_txt}<|im_end|>")
+                i += 1
+            elif role == "assistant":
+                reasoning_content = m.get("reasoning_content")
+                if not isinstance(reasoning_content, str):
+                    reasoning_content = ""
+                    if "</think>" in content:
+                        reasoning_content = (
+                            content.split("</think>", 1)[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
+                        )
+                        content = content.split("</think>", 1)[1].strip()
+                    elif "<think>" in content:
+                        before_t, after_t = content.split("<think>", 1)
+                        reasoning_content = after_t.lstrip("\n")
+                        content = before_t.strip()
+                content_clean = content.strip()
+                reasoning_clean = reasoning_content.strip()
+                tcs = m.get("tool_calls") or []
+                tc_str = "\n".join(self._format_tool_call_qwen4(tc) for tc in tcs)
+                if content_clean and tc_str:
+                    visible = f"{content_clean}\n{tc_str}"
+                else:
+                    visible = tc_str or content_clean
+                think_hdr = f"<think>\n{reasoning_clean}\n</think>\n\n" if reasoning_clean else ""
+                parts.append(f"<|im_start|>assistant\n{think_hdr}{visible}<|im_end|>")
+                i += 1
+            elif role == "tool":
+                tool_resps = []
+                while i < len(messages) and messages[i].get("role") == "tool":
+                    tc_content = self._extract_content(messages[i].get("content"))
+                    tool_resps.append(f"<tool_response>\n{tc_content}\n</tool_response>")
+                    i += 1
+                parts.append("<|im_start|>user\n" + "\n".join(tool_resps) + "<|im_end|>")
+            else:
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+                i += 1
+
+        if skip_thinking:
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think>\n")
+        return "\n".join(parts)
+
+    def _format_chat_prompt_qwen4(
+        self, messages: list, tools: Optional[list] = None, skip_thinking: bool = False
+    ) -> str:
+        norm_messages = self._normalize_qwen4_messages(messages)
+        tpl_str = getattr(self, "_chat_template_str", None)
+        if tpl_str:
+            try:
+                import jinja2
+
+                env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+                env.filters["tojson"] = lambda v, **kw: json.dumps(
+                    v, ensure_ascii=False, indent=kw.get("indent")
+                )
+
+                def _raise_exception(msg: str):
+                    raise ValueError(msg)
+
+                env.globals["raise_exception"] = _raise_exception
+                tpl = env.from_string(tpl_str)
+                rendered = tpl.render(
+                    messages=norm_messages,
+                    tools=tools,
+                    add_generation_prompt=True,
+                    enable_thinking=not skip_thinking,
+                    bos_token="",
+                    eos_token="<|im_end|>",
+                )
+                if isinstance(rendered, str) and rendered:
+                    return rendered
+            except Exception as exc:
+                if not getattr(self, "_jinja_warned", False):
+                    print(
+                        f"[!] Qwen4 Jinja chat_template render failed ({exc}); using Qwen4 fallback formatter.",
+                        flush=True,
+                    )
+                    self._jinja_warned = True
+        return self._format_chat_prompt_qwen4_fallback(norm_messages, tools=tools, skip_thinking=skip_thinking)
+
     def _format_chat_prompt(self, messages: list, tools: Optional[list] = None, skip_thinking: bool = False) -> str:
+        if getattr(self, "chat_format", "minicpm5") == "qwen4":
+            return self._format_chat_prompt_qwen4(messages, tools=tools, skip_thinking=skip_thinking)
         tools_block = ""
         if tools:
             tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
@@ -1058,18 +1344,92 @@ class MiniCPM5ShelfGraftEngine:
             return p_raw
 
     @classmethod
-    def _parse_tool_calls(
-        cls, text: str, tools: Optional[List[Dict[str, Any]]] = None
+    def _parse_qwen4_tool_calls(
+        cls, text: str, schema_map: Dict[str, Dict[str, str]]
     ) -> Tuple[str, List[Dict[str, Any]]]:
-        """
-        Parses MiniCPM5 XML (<function name="..."><param name="...">...</param></function>,
-        self-closing <function name="..." />, or unclosed EOF <function>), optional
-        <tool_call> wrappers, or JSON <tool_call> blocks, coercing values against `tools` schema.
-        """
         tool_calls: List[Dict[str, Any]] = []
-        schema_map = cls._build_tool_schema_map(tools)
+        tc_pat = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL)
+        param_pat = re.compile(
+            r"<parameter=([^>\n]+)>(.*?)(?:</parameter>|(?=<parameter=|</function>|</tool_call>|$))",
+            re.DOTALL,
+        )
 
-        # 1. Primary MiniCPM5 format: <function name="...">...</function> or <function name="..." />
+        def _extract_from_inner(inner: str) -> Optional[Dict[str, Any]]:
+            fn_match = re.search(r"<function=([^>\n]+)>", inner)
+            if fn_match:
+                fn_name = fn_match.group(1).strip()
+                prop_types = schema_map.get(fn_name, {})
+                args: Dict[str, Any] = {}
+                for pm in param_pat.finditer(inner):
+                    p_name = pm.group(1).strip()
+                    p_raw = pm.group(2).strip()
+                    args[p_name] = cls._coerce_arg_value(p_raw, prop_types.get(p_name))
+                return {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+            try:
+                obj = json.loads(inner)
+                fn_name = obj.get("name") or obj.get("function", {}).get("name", "")
+                raw_args = obj.get("arguments")
+                if raw_args is None:
+                    raw_args = obj.get("function", {}).get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except Exception:
+                        parsed_args = raw_args
+                else:
+                    parsed_args = raw_args
+                if isinstance(parsed_args, dict):
+                    prop_types = schema_map.get(fn_name, {})
+                    coerced_args: Dict[str, Any] = {}
+                    for k, v in parsed_args.items():
+                        if isinstance(v, str) and k in prop_types:
+                            coerced_args[k] = cls._coerce_arg_value(v, prop_types.get(k))
+                        else:
+                            coerced_args[k] = v
+                    args_str = json.dumps(coerced_args, ensure_ascii=False)
+                else:
+                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                if fn_name:
+                    return {
+                        "id": f"call_{uuid.uuid4().hex[:12]}",
+                        "type": "function",
+                        "function": {"name": fn_name, "arguments": args_str},
+                    }
+            except Exception:
+                pass
+            return None
+
+        for match in tc_pat.finditer(text):
+            inner = match.group(1).strip()
+            if not inner:
+                continue
+            tc_obj = _extract_from_inner(inner)
+            if tc_obj is not None:
+                tool_calls.append(tc_obj)
+
+        if tool_calls:
+            clean_text = tc_pat.sub("", text).strip()
+            return clean_text, tool_calls
+
+        # Bare <function=NAME>...</function> without <tool_call> wrapper
+        bare_fn_pat = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", re.DOTALL)
+        for match in bare_fn_pat.finditer(text):
+            tc_obj = _extract_from_inner(match.group(0))
+            if tc_obj is not None:
+                tool_calls.append(tc_obj)
+
+        clean_text = bare_fn_pat.sub("", text).strip() if tool_calls else text
+        return clean_text, tool_calls
+
+    @classmethod
+    def _parse_minicpm5_xml_tool_calls(
+        cls, text: str, schema_map: Dict[str, Dict[str, str]]
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        tool_calls: List[Dict[str, Any]] = []
         fn_pat = re.compile(
             r'<function\s+name="([^"]+)"(?:\s*/>|>(.*?)(?:</function>|$))',
             re.DOTALL,
@@ -1095,49 +1455,36 @@ class MiniCPM5ShelfGraftEngine:
         if tool_calls:
             clean_text = re.sub(r"<tool_call>\s*</tool_call>", "", fn_pat.sub("", text)).strip()
             return clean_text, tool_calls
+        return text, []
+
+    @classmethod
+    def _parse_tool_calls(
+        cls,
+        text: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        chat_format: str = "minicpm5",
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """
+        Parses MiniCPM5 XML (<function name="..."><param name="...">...</param></function>,
+        self-closing <function name="..." />, or unclosed EOF <function>), Qwen4
+        <tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>,
+        or JSON <tool_call> blocks, coercing values against `tools` schema.
+        """
+        schema_map = cls._build_tool_schema_map(tools)
+
+        if chat_format == "qwen4":
+            clean_text, tool_calls = cls._parse_qwen4_tool_calls(text, schema_map)
+            if tool_calls:
+                return clean_text, tool_calls
+            return cls._parse_minicpm5_xml_tool_calls(text, schema_map)
+
+        # 1. Primary MiniCPM5 format: <function name="...">...</function> or <function name="..." />
+        clean_text, tool_calls = cls._parse_minicpm5_xml_tool_calls(text, schema_map)
+        if tool_calls:
+            return clean_text, tool_calls
 
         # 2. Fallback: <tool_call><function=...> or JSON inside <tool_call>
-        tc_pat = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        for match in tc_pat.finditer(text):
-            inner = match.group(1).strip()
-            fn_match = re.search(r"<function=([^>\n]+)>", inner)
-            if fn_match:
-                fn_name = fn_match.group(1).strip()
-                args = {}
-                for pm in re.finditer(r"<parameter=([^>\n]+)>\s*(.*?)\s*</parameter>", inner, re.DOTALL):
-                    p_name = pm.group(1).strip()
-                    p_val_raw = pm.group(2).strip()
-                    try:
-                        args[p_name] = json.loads(p_val_raw)
-                    except Exception:
-                        args[p_name] = p_val_raw
-                tool_calls.append(
-                    {
-                        "id": f"call_{uuid.uuid4().hex[:12]}",
-                        "type": "function",
-                        "function": {"name": fn_name, "arguments": json.dumps(args, ensure_ascii=False)},
-                    }
-                )
-            else:
-                try:
-                    obj = json.loads(inner)
-                    fn_name = obj.get("name") or obj.get("function", {}).get("name", "")
-                    raw_args = obj.get("arguments") or obj.get("function", {}).get("arguments", {})
-                    if not isinstance(raw_args, str):
-                        raw_args = json.dumps(raw_args, ensure_ascii=False)
-                    if fn_name:
-                        tool_calls.append(
-                            {
-                                "id": f"call_{uuid.uuid4().hex[:12]}",
-                                "type": "function",
-                                "function": {"name": fn_name, "arguments": raw_args},
-                            }
-                        )
-                except Exception:
-                    pass
-
-        clean_text = tc_pat.sub("", text).strip() if tool_calls else text
-        return clean_text, tool_calls
+        return cls._parse_qwen4_tool_calls(text, schema_map)
 
     @staticmethod
     def _clean_reply(text: str) -> str:
@@ -1150,6 +1497,7 @@ class MiniCPM5ShelfGraftEngine:
         for tag in (
             "<|im_start|>",
             "<|im_end|>",
+            "<|endoftext|>",
             "<think>",
             "</think>",
             "<tool_call>",
@@ -1256,7 +1604,30 @@ class MiniCPM5ShelfGraftEngine:
             exported_chunks.append((c_p0, c_p1, evict_toks, kv_bytes, bk))
 
         rc = self.kv_lib.window_slide(ctx_ptr, 0, evict_p0, evict_p1)
-        if rc < 0:
+        if rc < -1:
+            # Hybrid/recurrent or MRoPE (n_pos_per_embd > 1) models cannot shift KV positions in-place:
+            # reset seq=0 and re-prefill the kept window (sys + post-evict tail) while still archiving evicted shelves.
+            kept_tokens = kv_state.active_tokens[:evict_p0] + kv_state.active_tokens[evict_p1:]
+            self.kv_lib.seq_rm(ctx_ptr, 0, -1, -1)
+            if kept_tokens:
+                self._set_embeddings(ctx_ptr, False)
+                for off in range(0, len(kept_tokens), 512):
+                    sub = kept_tokens[off : off + 512]
+                    dec_rc = self.kv_lib.decode_tokens(
+                        ctx_ptr,
+                        sub,
+                        start_pos=off,
+                        seq_id=0,
+                        n_batch=min(512, len(sub)),
+                        logits_last_only=(off + len(sub) >= len(kept_tokens)),
+                    )
+                    if dec_rc != 0:
+                        return False
+            print(
+                f"[KV-EVICT] window_slide unsupported (rc={rc}); reset seq=0 and re-prefilled {len(kept_tokens)} kept tokens",
+                flush=True,
+            )
+        elif rc < 0:
             return False
 
         chunk_group_id = kv_state.next_chunk_group_id
@@ -1318,6 +1689,7 @@ class MiniCPM5ShelfGraftEngine:
         query_tokens: List[int],
         max_recall_tokens: int,
         session_id: Optional[str] = None,
+        include_global: bool = True,
     ) -> List[int]:
         if self.shelf_bank.num_shelves <= 0 or max_recall_tokens <= 0 or not query_tokens:
             return []
@@ -1356,7 +1728,11 @@ class MiniCPM5ShelfGraftEngine:
         )
         coarse_k = min(max(64, (max_recall_tokens // chunk_sz) * 2), self.shelf_bank.num_shelves)
         scores, indices, _ = self.shelf_bank.search(
-            q_lex.unsqueeze(1), top_k=coarse_k, gpu_chunk_transfer=False, session_id=session_id
+            q_lex.unsqueeze(1),
+            top_k=coarse_k,
+            gpu_chunk_transfer=False,
+            session_id=session_id,
+            include_global=include_global,
         )
 
         q_unique = list({int(t) for t in q_tail_list if int(t) > 256})
@@ -1375,7 +1751,7 @@ class MiniCPM5ShelfGraftEngine:
                 tok_mat = torch.from_numpy(tok_mat)
             valid_rows: Optional[torch.Tensor] = None
             if session_id is not None and hasattr(self.shelf_bank, "get_session_mask"):
-                sess_mask = self.shelf_bank.get_session_mask(session_id)
+                sess_mask = self.shelf_bank.get_session_mask(session_id, include_global=include_global)
                 valid_rows = torch.nonzero(sess_mask, as_tuple=False).squeeze(-1)
                 sub_tok_mat = tok_mat[valid_rows] if valid_rows.numel() > 0 else tok_mat[:0]
             else:
@@ -1657,6 +2033,7 @@ class MiniCPM5ShelfGraftEngine:
         max_keep: int,
         use_shelf_bank: bool,
         ephemeral_len: int = 0,
+        include_global: bool = True,
     ) -> bool:
         if self.kv_lib is None:
             return False
@@ -1678,9 +2055,19 @@ class MiniCPM5ShelfGraftEngine:
         shelf_ids: List[int] = []
         sess_filter = kv_state.session_id or ""
         if use_shelf_bank and self.shelf_bank.num_shelves > 0 and recall_cap > 0:
-            shelf_ids = self._select_recall_shelves(query_tokens, recall_cap, session_id=sess_filter)
+            try:
+                shelf_ids = self._select_recall_shelves(
+                    query_tokens, recall_cap, session_id=sess_filter, include_global=include_global
+                )
+            except TypeError:
+                shelf_ids = self._select_recall_shelves(query_tokens, recall_cap, session_id=sess_filter)
 
         if shelf_ids == kv_state.recall_shelf_ids and (old_recall_len > 0 or not shelf_ids):
+            if not shelf_ids and old_recall_len == 0:
+                kv_state.last_kv_hits = 0
+                kv_state.last_text_fallbacks = 0
+                kv_state.recall_len = 0
+                kv_state.recall_shelf_ids = []
             return False
 
         plan: List[Tuple[int, Optional[Tuple[bytes, int, int, int]], List[int], int]] = []
@@ -1697,7 +2084,8 @@ class MiniCPM5ShelfGraftEngine:
 
         # Drop old recall + any trailing ephemeral tail after history_end (tail-injected recall)
         if len(kv_state.active_tokens) > history_end:
-            self.kv_lib.seq_rm(ctx_ptr, 0, history_end, -1)
+            if not self.kv_lib.seq_rm(ctx_ptr, 0, history_end, -1):
+                return False
             kv_state.active_tokens = kv_state.active_tokens[:history_end]
             kv_state.recall_len = 0
 
@@ -1783,6 +2171,9 @@ class MiniCPM5ShelfGraftEngine:
         decode_step = max(1, min(512, max_keep // 2))
         total_toks = len(tokens)
         for offset in range(0, total_toks, decode_step):
+            ev = getattr(self, "_active_cancel_event", None)
+            if ev is not None and ev.is_set():
+                raise _RequestCancelledError("Client disconnected / request cancelled")
             sub_chunk = tokens[offset : offset + decode_step]
             while len(kv_state.active_tokens) + len(sub_chunk) > max_keep:
                 if not self._evict_middle_kv_chunk(ctx_ptr, kv_state, max_keep, use_shelf_bank):
@@ -1843,6 +2234,81 @@ class MiniCPM5ShelfGraftEngine:
                 if is_history:
                     kv_state.history_len += len(sub_chunk)
 
+    def _full_reset_and_prefill(
+        self,
+        ctx_ptr: Any,
+        kv_state: ActiveKVState,
+        full_toks: List[int],
+        sys_end: int,
+        stable_history_full: List[int],
+        ephemeral_tail: List[int],
+        max_keep: int,
+        use_shelf_bank: bool,
+        need_emb: bool,
+        clear_seq: bool,
+        include_global: bool = True,
+    ) -> int:
+        assert self.kv_lib is not None
+        if clear_seq:
+            self.kv_lib.seq_rm(ctx_ptr, 0, -1, -1)
+        kv_state.active_tokens = []
+        kv_state.sys_end = sys_end
+        kv_state.history_len = 0
+        kv_state.recall_len = 0
+        kv_state.recall_shelf_ids = []
+        kv_state.last_kv_hits = 0
+        kv_state.last_text_fallbacks = 0
+        kv_state.virtual_pos_offset = 0
+        kv_state.evicted_ranges.clear()
+        kv_state.evictions_count = 0
+
+        # Decode sys + stable_history_full first, then recall_band, then ephemeral_tail
+        sys_and_hist = full_toks[: sys_end + len(stable_history_full)]
+        self._decode_prefill_with_embedding_toggle(
+            ctx_ptr,
+            kv_state,
+            sys_and_hist,
+            max_keep,
+            use_shelf_bank,
+            need_final_embeddings=need_emb and not ephemeral_tail,
+            is_history=False,
+        )
+        kv_state.history_len = max(0, len(kv_state.active_tokens) - sys_end)
+        if use_shelf_bank and self.shelf_bank.num_shelves > 0:
+            self._page_recall_shelves(
+                ctx_ptr,
+                kv_state,
+                full_toks,
+                max_keep,
+                use_shelf_bank,
+                ephemeral_len=len(ephemeral_tail),
+                include_global=include_global,
+            )
+        if ephemeral_tail:
+            self._decode_prefill_with_embedding_toggle(
+                ctx_ptr,
+                kv_state,
+                ephemeral_tail,
+                max_keep,
+                use_shelf_bank,
+                need_final_embeddings=need_emb,
+                is_history=False,
+            )
+        elif kv_state.recall_len > 0 and len(kv_state.active_tokens) > sys_end:
+            last_pos = len(kv_state.active_tokens) - 1
+            if self.kv_lib.seq_rm(ctx_ptr, 0, last_pos, -1):
+                last_tok = [kv_state.active_tokens.pop()]
+                self._decode_prefill_with_embedding_toggle(
+                    ctx_ptr,
+                    kv_state,
+                    last_tok,
+                    max_keep,
+                    use_shelf_bank,
+                    need_final_embeddings=need_emb,
+                    is_history=False,
+                )
+        return len(full_toks)
+
     def _prepare_kv_for_prompt(
         self,
         ctx_ptr: Any,
@@ -1850,6 +2316,7 @@ class MiniCPM5ShelfGraftEngine:
         full_toks: List[int],
         max_keep: int,
         use_shelf_bank: bool,
+        include_global: bool = True,
     ) -> Tuple[int, int]:
         assert self.kv_lib is not None
         sys_end = self._find_sys_end(full_toks, max_keep)
@@ -1869,40 +2336,19 @@ class MiniCPM5ShelfGraftEngine:
 
         total_delta_decoded = 0
         if not prefix_matched:
-            if kv_state.active_tokens:
-                self.kv_lib.seq_rm(ctx_ptr, 0, -1, -1)
-            kv_state.active_tokens = []
-            kv_state.sys_end = sys_end
-            kv_state.history_len = 0
-            kv_state.recall_len = 0
-            kv_state.recall_shelf_ids = []
-            kv_state.virtual_pos_offset = 0
-            kv_state.evicted_ranges.clear()
-            kv_state.evictions_count = 0
-
-            # Decode sys + stable_history_full first, then ephemeral_tail
-            sys_and_hist = full_toks[: sys_end + len(stable_history_full)]
-            self._decode_prefill_with_embedding_toggle(
+            total_delta_decoded = self._full_reset_and_prefill(
                 ctx_ptr,
                 kv_state,
-                sys_and_hist,
+                full_toks,
+                sys_end,
+                stable_history_full,
+                ephemeral_tail,
                 max_keep,
                 use_shelf_bank,
-                need_final_embeddings=need_emb and not ephemeral_tail,
-                is_history=False,
+                need_emb,
+                clear_seq=bool(kv_state.active_tokens),
+                include_global=include_global,
             )
-            kv_state.history_len = max(0, len(kv_state.active_tokens) - sys_end)
-            if ephemeral_tail:
-                self._decode_prefill_with_embedding_toggle(
-                    ctx_ptr,
-                    kv_state,
-                    ephemeral_tail,
-                    max_keep,
-                    use_shelf_bank,
-                    need_final_embeddings=need_emb,
-                    is_history=False,
-                )
-            total_delta_decoded = len(full_toks)
         else:
             hist_in_kv = kv_state.active_tokens[sys_end : sys_end + kv_state.history_len]
             hist_in_full = stable_history_full[kv_state.virtual_pos_offset :]
@@ -1911,86 +2357,121 @@ class MiniCPM5ShelfGraftEngine:
             while lcp_hist < limit_hist and hist_in_kv[lcp_hist] == hist_in_full[lcp_hist]:
                 lcp_hist += 1
 
+            need_full_reset = False
             delta_history = hist_in_full[lcp_hist:]
             if lcp_hist < kv_state.history_len or delta_history:
                 keep_hist_end = sys_end + lcp_hist
                 if keep_hist_end < len(kv_state.active_tokens):
-                    self.kv_lib.seq_rm(ctx_ptr, 0, keep_hist_end, -1)
-                    kv_state.active_tokens = kv_state.active_tokens[:keep_hist_end]
-                kv_state.history_len = lcp_hist
-                kv_state.recall_len = 0
-                kv_state.recall_shelf_ids = []
+                    if not self.kv_lib.seq_rm(ctx_ptr, 0, keep_hist_end, -1):
+                        need_full_reset = True
+                    else:
+                        kv_state.active_tokens = kv_state.active_tokens[:keep_hist_end]
+                if not need_full_reset:
+                    kv_state.history_len = lcp_hist
+                    kv_state.recall_len = 0
+                    kv_state.recall_shelf_ids = []
 
-                if delta_history:
+                    if delta_history:
+                        self._decode_prefill_with_embedding_toggle(
+                            ctx_ptr,
+                            kv_state,
+                            delta_history,
+                            max_keep,
+                            use_shelf_bank,
+                            need_final_embeddings=need_emb and not ephemeral_tail,
+                            is_history=True,
+                        )
+                        total_delta_decoded += len(delta_history)
+
+            if not need_full_reset:
+                # Page recall shelves at the tail (after stable_history_prefix, before ephemeral_tail)
+                if (
+                    kv_state.virtual_pos_offset == 0
+                    and len(full_toks) <= max_keep
+                    and kv_state.recall_len == 0
+                    and not (use_shelf_bank and self.shelf_bank.num_shelves > 0)
+                ):
+                    recall_changed = False
+                else:
+                    recall_changed = self._page_recall_shelves(
+                        ctx_ptr,
+                        kv_state,
+                        full_toks,
+                        max_keep,
+                        use_shelf_bank,
+                        ephemeral_len=len(ephemeral_tail),
+                        include_global=include_global,
+                    )
+
+                eph_start = sys_end + kv_state.history_len + kv_state.recall_len
+                eph_in_kv = kv_state.active_tokens[eph_start:]
+                lcp_eph = 0
+                if not recall_changed:
+                    limit_eph = min(len(eph_in_kv), len(ephemeral_tail))
+                    while lcp_eph < limit_eph and eph_in_kv[lcp_eph] == ephemeral_tail[lcp_eph]:
+                        lcp_eph += 1
+
+                keep_eph_end = eph_start + lcp_eph
+                if keep_eph_end < len(kv_state.active_tokens):
+                    if not self.kv_lib.seq_rm(ctx_ptr, 0, keep_eph_end, -1):
+                        need_full_reset = True
+                    else:
+                        kv_state.active_tokens = kv_state.active_tokens[:keep_eph_end]
+
+            if not need_full_reset:
+                delta_eph = ephemeral_tail[lcp_eph:]
+                if delta_eph:
                     self._decode_prefill_with_embedding_toggle(
                         ctx_ptr,
                         kv_state,
-                        delta_history,
+                        delta_eph,
                         max_keep,
                         use_shelf_bank,
-                        need_final_embeddings=need_emb and not ephemeral_tail,
-                        is_history=True,
+                        need_final_embeddings=need_emb,
+                        is_history=False,
                     )
-                    total_delta_decoded += len(delta_history)
+                    total_delta_decoded += len(delta_eph)
+                elif recall_changed and len(kv_state.active_tokens) > sys_end:
+                    # Re-decode final token so live logits/embeddings are fresh after recall change
+                    last_pos = len(kv_state.active_tokens) - 1
+                    if not self.kv_lib.seq_rm(ctx_ptr, 0, last_pos, -1):
+                        need_full_reset = True
+                    else:
+                        last_tok = [kv_state.active_tokens.pop()]
+                        if not ephemeral_tail and kv_state.recall_len == 0 and kv_state.history_len > 0:
+                            kv_state.history_len -= 1
+                            is_hist_last = True
+                        else:
+                            is_hist_last = False
+                        self._decode_prefill_with_embedding_toggle(
+                            ctx_ptr,
+                            kv_state,
+                            last_tok,
+                            max_keep,
+                            use_shelf_bank,
+                            need_final_embeddings=need_emb,
+                            is_history=is_hist_last,
+                        )
+                        total_delta_decoded += 1
 
-            # Page recall shelves at the tail (after stable_history_prefix, before ephemeral_tail)
-            if kv_state.virtual_pos_offset == 0 and len(full_toks) <= max_keep and kv_state.recall_len == 0:
-                recall_changed = False
-            else:
-                recall_changed = self._page_recall_shelves(
+            if need_full_reset:
+                print(
+                    "[KV-PREP] partial seq_rm rejected (hybrid/recurrent state); resetting seq=0 for full prefill",
+                    flush=True,
+                )
+                total_delta_decoded = self._full_reset_and_prefill(
                     ctx_ptr,
                     kv_state,
                     full_toks,
+                    sys_end,
+                    stable_history_full,
+                    ephemeral_tail,
                     max_keep,
                     use_shelf_bank,
-                    ephemeral_len=len(ephemeral_tail),
+                    need_emb,
+                    clear_seq=True,
+                    include_global=include_global,
                 )
-
-            eph_start = sys_end + kv_state.history_len + kv_state.recall_len
-            eph_in_kv = kv_state.active_tokens[eph_start:]
-            lcp_eph = 0
-            if not recall_changed:
-                limit_eph = min(len(eph_in_kv), len(ephemeral_tail))
-                while lcp_eph < limit_eph and eph_in_kv[lcp_eph] == ephemeral_tail[lcp_eph]:
-                    lcp_eph += 1
-
-            keep_eph_end = eph_start + lcp_eph
-            if keep_eph_end < len(kv_state.active_tokens):
-                self.kv_lib.seq_rm(ctx_ptr, 0, keep_eph_end, -1)
-                kv_state.active_tokens = kv_state.active_tokens[:keep_eph_end]
-
-            delta_eph = ephemeral_tail[lcp_eph:]
-            if delta_eph:
-                self._decode_prefill_with_embedding_toggle(
-                    ctx_ptr,
-                    kv_state,
-                    delta_eph,
-                    max_keep,
-                    use_shelf_bank,
-                    need_final_embeddings=need_emb,
-                    is_history=False,
-                )
-                total_delta_decoded += len(delta_eph)
-            elif recall_changed and len(kv_state.active_tokens) > sys_end:
-                # Re-decode final token so live logits/embeddings are fresh after recall change
-                last_pos = len(kv_state.active_tokens) - 1
-                last_tok = [kv_state.active_tokens.pop()]
-                self.kv_lib.seq_rm(ctx_ptr, 0, last_pos, -1)
-                if not ephemeral_tail and kv_state.recall_len == 0 and kv_state.history_len > 0:
-                    kv_state.history_len -= 1
-                    is_hist_last = True
-                else:
-                    is_hist_last = False
-                self._decode_prefill_with_embedding_toggle(
-                    ctx_ptr,
-                    kv_state,
-                    last_tok,
-                    max_keep,
-                    use_shelf_bank,
-                    need_final_embeddings=need_emb,
-                    is_history=is_hist_last,
-                )
-                total_delta_decoded += 1
 
         kv_state.last_delta_decoded = total_delta_decoded
         return total_delta_decoded, kv_state.virtual_pos_offset
@@ -2141,6 +2622,8 @@ class MiniCPM5ShelfGraftEngine:
         use_reasoning_bank: bool = True,
         consolidate: bool = False,
         session_id: Optional[str] = None,
+        max_think_tokens_override: Optional[int] = None,
+        include_global: bool = True,
     ) -> Dict[str, Any]:
         with self.lock:
             sess = self.sessions.setdefault(session_id, {"sym": SymbolicWorkingMemory()}) if session_id else None
@@ -2152,7 +2635,12 @@ class MiniCPM5ShelfGraftEngine:
             total_prompt_toks = len(full_toks)
 
             stops = [stop] if isinstance(stop, str) else ([str(s) for s in stop if s] if stop else [])
-            for st in ("<|im_end|>", "</s>"):
+            default_stops = (
+                ("<|im_end|>", "<|endoftext|>", "</s>")
+                if getattr(self, "chat_format", "minicpm5") == "qwen4"
+                else ("<|im_end|>", "</s>")
+            )
+            for st in default_stops:
                 if st not in stops:
                     stops.append(st)
 
@@ -2163,10 +2651,13 @@ class MiniCPM5ShelfGraftEngine:
                 max_keep = max(512, self.max_active_tokens - headroom)
                 kv_state = self._get_or_reset_kv_state(ctx_ptr, session_id)
                 _, spilled_toks = self._prepare_kv_for_prompt(
-                    ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank
+                    ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank, include_global=include_global
                 )
                 last_lp = self._build_logits_processor(
-                    kv_state.active_tokens, use_shelf_bank, use_reasoning_bank
+                    kv_state.active_tokens,
+                    use_shelf_bank,
+                    use_reasoning_bank,
+                    max_think_tokens_override=max_think_tokens_override,
                 )
                 gen_ids: List[int] = []
                 finish_reason = "stop"
@@ -2198,7 +2689,12 @@ class MiniCPM5ShelfGraftEngine:
 
                 def _call():
                     nonlocal last_lp
-                    last_lp = self._build_logits_processor(active_toks, use_shelf_bank, use_reasoning_bank)
+                    last_lp = self._build_logits_processor(
+                        active_toks,
+                        use_shelf_bank,
+                        use_reasoning_bank,
+                        max_think_tokens_override=max_think_tokens_override,
+                    )
                     return self.llm.create_completion(
                         prompt=active_toks,
                         max_tokens=max_tokens,
@@ -2243,10 +2739,18 @@ class MiniCPM5ShelfGraftEngine:
                 added_shelves = self._consolidate_text(reply)
 
             kv_shelves_paged = 0
+            recall_len = 0
+            recall_shelves = 0
+            last_kv_hits = 0
+            last_text_fallbacks = 0
             if self._use_kv_paging():
                 kv_state_cur = self._kv_states.get(session_id or "__default__")
                 if kv_state_cur is not None:
                     kv_shelves_paged = int(kv_state_cur.kv_shelves_paged)
+                    recall_len = int(kv_state_cur.recall_len)
+                    recall_shelves = len(kv_state_cur.recall_shelf_ids)
+                    last_kv_hits = int(kv_state_cur.last_kv_hits)
+                    last_text_fallbacks = int(kv_state_cur.last_text_fallbacks)
 
             return {
                 "text": reply,
@@ -2258,6 +2762,10 @@ class MiniCPM5ShelfGraftEngine:
                 "shelves_added": added_shelves,
                 "active_shelves": self.shelf_bank.num_shelves,
                 "kv_shelves_paged": kv_shelves_paged,
+                "recall_len": recall_len,
+                "recall_shelves": recall_shelves,
+                "last_kv_hits": last_kv_hits,
+                "last_text_fallbacks": last_text_fallbacks,
             }
 
     def stream_generate_text(
@@ -2273,6 +2781,8 @@ class MiniCPM5ShelfGraftEngine:
         session_id: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
+        max_think_tokens_override: Optional[int] = None,
+        include_global: bool = True,
     ):
         with self.lock:
             sess = self.sessions.setdefault(session_id, {"sym": SymbolicWorkingMemory()}) if session_id else None
@@ -2284,7 +2794,12 @@ class MiniCPM5ShelfGraftEngine:
             total_prompt_toks = len(full_toks)
 
             stops = [stop] if isinstance(stop, str) else ([str(s) for s in stop if s] if stop else [])
-            for st in ("<|im_end|>", "</s>"):
+            default_stops = (
+                ("<|im_end|>", "<|endoftext|>", "</s>")
+                if getattr(self, "chat_format", "minicpm5") == "qwen4"
+                else ("<|im_end|>", "</s>")
+            )
+            for st in default_stops:
                 if st not in stops:
                     stops.append(st)
 
@@ -2303,6 +2818,7 @@ class MiniCPM5ShelfGraftEngine:
                     use_shelf_bank,
                     use_reasoning_bank,
                     allow_copy_bias=not bool(tools),
+                    max_think_tokens_override=max_think_tokens_override,
                 )
                 kwargs: Dict[str, Any] = {
                     "prompt": active_toks,
@@ -2410,14 +2926,21 @@ class MiniCPM5ShelfGraftEngine:
                 headroom = min(8192, max(2048, self.max_active_tokens // 4))
                 max_keep = max(512, self.max_active_tokens - headroom)
                 kv_state = self._get_or_reset_kv_state(ctx_ptr, session_id)
-                self._prepare_kv_for_prompt(
-                    ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank
-                )
+                self._active_cancel_event = cancel_event
+                try:
+                    self._prepare_kv_for_prompt(
+                        ctx_ptr, kv_state, full_toks, max_keep, use_shelf_bank, include_global=include_global
+                    )
+                except _RequestCancelledError:
+                    return
+                finally:
+                    self._active_cancel_event = None
                 last_lp = self._build_logits_processor(
                     kv_state.active_tokens,
                     use_shelf_bank,
                     use_reasoning_bank,
                     allow_copy_bias=not bool(tools),
+                    max_think_tokens_override=max_think_tokens_override,
                 )
                 for piece, tok_id, fin in self._iter_incremental_tokens(
                     ctx_ptr=ctx_ptr,
@@ -2479,7 +3002,9 @@ class MiniCPM5ShelfGraftEngine:
             if pending:
                 yield pending
 
-            _, tool_calls = self._parse_tool_calls(acc, tools=tools)
+            _, tool_calls = self._parse_tool_calls(
+                acc, tools=tools, chat_format=getattr(self, "chat_format", "minicpm5")
+            )
             if tool_calls:
                 finish_reason = "tool_calls"
                 print(f"[TOOL_CALL stream] {tool_calls}", flush=True)
@@ -2712,6 +3237,7 @@ class MiniCPM5ShelfGraftEngine:
         return {
             "status": "ok",
             "backend": "llama.cpp-cuda-minicpm5-hidden-state-graft",
+            "chat_format": getattr(self, "chat_format", "minicpm5"),
             "gguf_path": self.args.gguf_path,
             "n_embd": self.n_embd,
             "n_vocab": self.n_vocab,
@@ -2734,7 +3260,56 @@ class MiniCPM5ShelfGraftEngine:
             "reasoning_entries": self.reasoning_bank.num_entries if self.reasoning_bank else 0,
             "self_weights_enabled": bool(self.self_weights is not None and self.self_weights.enabled),
             "self_weights_step": int(self.self_weights.step_count) if self.self_weights is not None else 0,
+            "thinking_level": getattr(self.args, "thinking_level", None)
+            or (
+                "off"
+                if getattr(self.args, "skip_thinking", False)
+                else f"custom:{getattr(self.args, 'max_think_tokens', 1536)}"
+            ),
         }
+
+
+THINKING_LEVEL_BUDGETS: Dict[str, Tuple[bool, int]] = {
+    "off": (True, 0),
+    "none": (True, 0),
+    "minimal": (True, 0),
+    "low": (False, 256),
+    "medium": (False, 768),
+    "high": (False, 2048),
+    "unlimited": (False, 0),
+}
+
+
+def resolve_thinking_level(level: Optional[str]) -> Optional[Tuple[bool, int]]:
+    """Map a thinking_level / reasoning_effort string to (skip_thinking, max_think_tokens)."""
+    if level is None:
+        return None
+    norm = str(level).strip().lower()
+    if not norm:
+        return None
+    return THINKING_LEVEL_BUDGETS.get(norm)
+
+
+def apply_thinking_level_args(args: argparse.Namespace) -> argparse.Namespace:
+    """Apply --thinking_level preset onto parsed CLI args, overriding --skip_thinking and --max_think_tokens."""
+    if getattr(args, "thinking_level", None) is not None:
+        lvl = args.thinking_level.lower()
+        if lvl in ("off", "none"):
+            args.skip_thinking = True
+            args.max_think_tokens = 0
+        elif lvl == "low":
+            args.skip_thinking = False
+            args.max_think_tokens = 256
+        elif lvl == "medium":
+            args.skip_thinking = False
+            args.max_think_tokens = 768
+        elif lvl == "high":
+            args.skip_thinking = False
+            args.max_think_tokens = 2048
+        elif lvl == "unlimited":
+            args.skip_thinking = False
+            args.max_think_tokens = 0
+    return args
 
 
 def make_handler(engine: MiniCPM5ShelfGraftEngine):
@@ -2789,6 +3364,28 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                 }
                 if not _emit(f"data: {json.dumps(first_ev)}\n\n".encode("utf-8")):
                     return
+
+            stream_done = threading.Event()
+            if cancel_event is not None:
+                def _watch_disconnect():
+                    conn = getattr(self, "connection", None)
+                    if conn is None:
+                        return
+                    while not stream_done.is_set() and not cancel_event.is_set():
+                        try:
+                            readable, _, _ = select.select([conn], [], [], 0.15)
+                            if readable:
+                                data = conn.recv(1, socket.MSG_PEEK)
+                                if data == b"":
+                                    cancel_event.set()
+                                    break
+                        except (BlockingIOError, socket.timeout):
+                            continue
+                        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                            cancel_event.set()
+                            break
+
+                threading.Thread(target=_watch_disconnect, daemon=True).start()
 
             try:
                 for item in gen_iter:
@@ -2868,6 +3465,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
 
                 _emit(b"data: [DONE]\n\n")
             finally:
+                stream_done.set()
                 if cancel_event is not None:
                     cancel_event.set()
                 if hasattr(gen_iter, "close"):
@@ -2922,15 +3520,28 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                 max_toks = int(data.get("max_completion_tokens") or data.get("max_tokens") or engine.args.default_max_tokens)
                 stream = bool(data.get("stream", False))
                 consolidate = bool(data.get("consolidate", engine.args.auto_consolidate))
-                reasoning_effort = str(data.get("reasoning_effort", "")).lower()
-                skip_thinking = bool(
-                    data.get("enable_thinking") is False
-                    or reasoning_effort in ("none", "minimal", "off")
-                    or (engine.args.skip_thinking and data.get("enable_thinking") is not True)
+                req_thinking_raw = data.get("thinking_level")
+                if req_thinking_raw is None or str(req_thinking_raw).strip() == "":
+                    req_thinking_raw = data.get("reasoning_effort")
+                req_thinking_resolved = resolve_thinking_level(
+                    str(req_thinking_raw) if req_thinking_raw is not None else None
                 )
+                max_think_tokens_override: Optional[int] = None
+                if req_thinking_resolved is not None:
+                    req_skip_thinking, max_think_tokens_override = req_thinking_resolved
+                    skip_thinking = bool(
+                        data.get("enable_thinking") is False
+                        or (req_skip_thinking and data.get("enable_thinking") is not True)
+                    )
+                else:
+                    skip_thinking = bool(
+                        data.get("enable_thinking") is False
+                        or (engine.args.skip_thinking and data.get("enable_thinking") is not True)
+                    )
 
                 if path in ("/v1/chat/completions", "/chat/completions"):
                     tools = data.get("tools")
+                    include_global = bool(data.get("include_global", True))
                     prompt = engine._format_chat_prompt(
                         data.get("messages", []),
                         tools=tools,
@@ -2951,6 +3562,8 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             session_id=data.get("session_id"),
                             tools=tools,
                             cancel_event=cancel_ev,
+                            max_think_tokens_override=max_think_tokens_override,
+                            include_global=include_global,
                         )
                         self._send_sse_stream(req_id, req_model, True, gen_iter, cancel_event=cancel_ev)
                     else:
@@ -2964,8 +3577,14 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             use_reasoning_bank=bool(data.get("use_reasoning_bank", True)),
                             consolidate=consolidate,
                             session_id=data.get("session_id"),
+                            max_think_tokens_override=max_think_tokens_override,
+                            include_global=include_global,
                         )
-                        clean_txt, tool_calls = engine._parse_tool_calls(res["text"], tools=tools)
+                        clean_txt, tool_calls = engine._parse_tool_calls(
+                            res["text"],
+                            tools=tools,
+                            chat_format=getattr(engine, "chat_format", "minicpm5"),
+                        )
                         if tool_calls:
                             print(f"[TOOL_CALL] {tool_calls}", flush=True)
                         msg_obj: Dict[str, Any] = {
@@ -2998,12 +3617,17 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                                 "memory": {
                                     "shelves_added": res["shelves_added"],
                                     "active_shelves": res["active_shelves"],
+                                    "recall_len": res.get("recall_len", 0),
+                                    "recall_shelves": res.get("recall_shelves", 0),
+                                    "last_kv_hits": res.get("last_kv_hits", 0),
+                                    "last_text_fallbacks": res.get("last_text_fallbacks", 0),
                                 },
                             },
                         )
                 elif path in ("/v1/completions", "/completions"):
                     raw_prompt = data.get("prompt", "")
                     prompt = raw_prompt[0] if isinstance(raw_prompt, list) else str(raw_prompt)
+                    include_global = bool(data.get("include_global", True))
                     req_id = f"cmpl-{int(time.time() * 1000)}"
                     if stream:
                         gen_iter = engine.stream_generate_text(
@@ -3016,6 +3640,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             use_reasoning_bank=bool(data.get("use_reasoning_bank", True)),
                             consolidate=consolidate,
                             session_id=data.get("session_id"),
+                            include_global=include_global,
                         )
                         self._send_sse_stream(req_id, req_model, False, gen_iter)
                     else:
@@ -3029,6 +3654,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                             use_reasoning_bank=bool(data.get("use_reasoning_bank", True)),
                             consolidate=consolidate,
                             session_id=data.get("session_id"),
+                            include_global=include_global,
                         )
                         self._send_json(
                             200,
@@ -3053,6 +3679,10 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
                                 "memory": {
                                     "shelves_added": res["shelves_added"],
                                     "active_shelves": res["active_shelves"],
+                                    "recall_len": res.get("recall_len", 0),
+                                    "recall_shelves": res.get("recall_shelves", 0),
+                                    "last_kv_hits": res.get("last_kv_hits", 0),
+                                    "last_text_fallbacks": res.get("last_text_fallbacks", 0),
                                 },
                             },
                         )
@@ -3138,12 +3768,7 @@ def make_handler(engine: MiniCPM5ShelfGraftEngine):
     return Handler
 
 
-def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Serve MiniCPM5-15B-A2.5B GGUF via llama.cpp C++/CUDA with Hidden-State Shelf Graft.")
     parser.add_argument("--gguf_path", type=str, required=True, help="Path to MiniCPM5 .gguf model file")
     parser.add_argument("--shelf_bank", type=str, required=True, help="Path to ExternalShelfBank checkpoint (.pt)")
@@ -3161,6 +3786,13 @@ def main():
     parser.add_argument("--self_weights_l2", type=float, default=0.01, help="L2 anchor weight for SelfModifyingWeightLayer")
     parser.add_argument("--self_weights_d_fast", type=int, default=256, help="Fast-weight memory dimension for SelfModifyingWeightLayer")
     parser.add_argument("--served_model_name", type=str, default="openbmb/MiniCPM5-15B-A2.5B", help="Model ID reported by /v1/models")
+    parser.add_argument(
+        "--chat_format",
+        type=str,
+        default="auto",
+        choices=["auto", "minicpm5", "qwen4"],
+        help="Chat template & tool-call format ('auto', 'minicpm5', or 'qwen4')",
+    )
     parser.add_argument("--max_active_tokens", type=int, default=32768, help="Active C++ KV-cache window (default: 32768)")
     parser.add_argument("--max_shelves", type=int, default=131072, help="Max shelves capacity (131072 * 64 = 8.38M virtual tokens)")
     parser.add_argument("--max_kv_ram_mb", type=float, default=4096.0, help="Bounded host RAM budget (MB) for KVShelfStore")
@@ -3173,7 +3805,15 @@ def main():
     parser.add_argument("--shelf_key_quant", type=str, default="int8", choices=["none", "float16", "int8"], help="Quantization for ExternalShelfBank landmark keys")
     parser.add_argument("--shelf_token_dtype", type=str, default="int32", choices=["int32", "int64"], help="Storage dtype for ExternalShelfBank token IDs")
     parser.add_argument("--n_gpu_layers", type=int, default=-1, help="Layers to offload to GPU (-1 = all)")
+    parser.add_argument("--tensor_split", type=str, default=None, help="Comma-separated GPU VRAM split ratios (e.g. 0.62,0.38)")
+    parser.add_argument("--kv_type", type=str, default="f16", choices=["f16", "q8_0", "q4_0"], help="KV cache quantization type (f16, q8_0, q4_0)")
     parser.add_argument("--n_threads", type=int, default=8)
+    parser.add_argument(
+        "--n_seq_max",
+        type=int,
+        default=1,
+        help="Max sequence slots in llama_context (default 1; prevents 256-slot OOM on hybrid/recurrent models when embedding=True)",
+    )
     parser.add_argument("--flash_attn", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--d_key", type=int, default=64)
     parser.add_argument("--chunk_size", type=int, default=64)
@@ -3184,6 +3824,13 @@ def main():
     parser.add_argument("--auto_consolidate", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip_thinking", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--max_think_tokens", type=int, default=1536)
+    parser.add_argument(
+        "--thinking_level",
+        type=str,
+        choices=["off", "none", "low", "medium", "high", "unlimited"],
+        default=None,
+        help="Preset thinking budget level: off/none (skip thinking), low (256), medium (768), high (2048), unlimited (0/no cap). Overrides --skip_thinking and --max_think_tokens when set.",
+    )
     parser.add_argument("--loop_breaker", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--loop_ngram_size", type=int, default=16)
     parser.add_argument("--loop_max_period", type=int, default=24)
@@ -3198,7 +3845,18 @@ def main():
         default=os.path.join(_PARENT_DIR, "logs", "lmserver.log"),
         help="Path to tee stdout/stderr server logs (pass '' to disable)",
     )
+    return parser
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = build_arg_parser()
     args = parser.parse_args()
+    apply_thinking_level_args(args)
 
     if args.log_file:
         os.makedirs(os.path.dirname(os.path.abspath(args.log_file)), exist_ok=True)

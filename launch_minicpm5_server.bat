@@ -16,8 +16,8 @@ echo [*] Launching Shelf-Grafted MiniCPM5-15B-A2.5B server on http://127.0.0.1:8
   --served_model_name "openbmb/MiniCPM5-15B-A2.5B" ^
   --max_active_tokens 131072 ^
   --kv_type q8_0 ^
-  --tensor_split 1.0,0.0 ^
-  --device cuda:1 ^
+  --tensor_split 0.62,0.38 ^
+  --device cpu ^
   --max_shelves 131072 ^
   --max_kv_ram_mb 16384 ^
   --kv_paging_mode kv ^

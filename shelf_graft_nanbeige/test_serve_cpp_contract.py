@@ -217,7 +217,10 @@ class ServeCppContractTests(unittest.TestCase):
         self.assertTrue(
             injected.startswith("<|im_start|>system\nBIG SYSTEM PROMPT + TOOLS<|im_end|>")
         )
-        self.assertIn("[Working Memory: alpha = 42]\n<|im_start|>assistant", injected)
+        self.assertIn(
+            "<|im_start|>system\n<working_memory>\n[Working Memory: alpha = 42]\n</working_memory><|im_end|>\n<|im_start|>assistant",
+            injected,
+        )
 
 
 class WeightsHttpContractTests(unittest.TestCase):

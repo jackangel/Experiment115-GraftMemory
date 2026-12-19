@@ -78,6 +78,7 @@ Pretrained adapter and memory bank `.pt` files are published on Hugging Face:
 | :--- | :--- | :--- |
 | **Nanbeige4.3-3B** | [jackangel/NanbeigeMemoryGraft](https://huggingface.co/jackangel/NanbeigeMemoryGraft) | `checkpoints_nanbeige/` |
 | **MiniCPM5-15B-A2.5B** | [jackangel/MiniCPM5MemoryGraft](https://huggingface.co/jackangel/MiniCPM5MemoryGraft) | `checkpoints_minicpm5/` |
+| **Qwen4-35B-A3B** | [jackangel/Qwen4_35B_MemoryGraft](https://huggingface.co/jackangel/Qwen4_35B_MemoryGraft) | `checkpoints_qwen4/` |
 
 Download them with `huggingface-cli` (or `hf download`):
 
@@ -87,9 +88,12 @@ huggingface-cli download jackangel/NanbeigeMemoryGraft --local-dir checkpoints_n
 
 # MiniCPM5-15B-A2.5B checkpoints
 huggingface-cli download jackangel/MiniCPM5MemoryGraft --local-dir checkpoints_minicpm5
+
+# Qwen4-35B-A3B checkpoints
+huggingface-cli download jackangel/Qwen4_35B_MemoryGraft --local-dir checkpoints_qwen4
 ```
 
-You will also need the corresponding base GGUF model file (e.g., `Nanbeige4.3-3B-Q6_K.gguf` or `MiniCPM5-15B-A2.5B-Q4_K_M.gguf`) placed in `models/` or referenced via `GGUF_PATH`.
+You will also need the corresponding base GGUF model file (e.g., `Nanbeige4.3-3B-Q6_K.gguf`, `MiniCPM5-15B-A2.5B-Q4_K_M.gguf`, or `Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf`) placed in `models/` or referenced via `GGUF_PATH`.
 
 ---
 
@@ -157,14 +161,51 @@ python -u shelf_graft_nanbeige/serve_cpp.py \
 
 *(See [shelf_graft_nanbeige/README.md](shelf_graft_nanbeige/README.md) for PyTorch HF training, `train_graft.py`, `chat_continuous.py`, and benchmark details.)*
 
+### Option C: Qwen4-35B-A3B (KV-Paged C++ Server)
+
+Using the Windows launcher (use `launch_qwen4_server_no_thinking.bat` for `--thinking_level off`):
+```bat
+set GGUF_PATH=C:\path\to\Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf
+launch_qwen4_server.bat
+```
+
+Or directly with Python:
+```bash
+python -u shelf_graft_minicpm5/serve_cpp.py \
+  --gguf_path models/Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf \
+  --shelf_bank checkpoints_qwen4/shelf_bank.pt \
+  --reasoning_bank checkpoints_qwen4/reasoning_bank.pt \
+  --adapters checkpoints_qwen4/best_adapters.pt \
+  --self_weights checkpoints_qwen4/self_modified_weights.pt \
+  --served_model_name "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO" \
+  --chat_format auto \
+  --max_active_tokens 131072 \
+  --kv_type q8_0 \
+  --tensor_split 0.62,0.38 \
+  --device cpu \
+  --max_shelves 131072 \
+  --max_kv_ram_mb 16384 \
+  --kv_paging_mode kv \
+  --kv_recall_band 4096 \
+  --kv_backing_dir checkpoints_qwen4/kv_cache_backing \
+  --kv_block_routing \
+  --kv_block_top_k 64 \
+  --shelf_key_quant int8 \
+  --shelf_token_dtype int32 \
+  --auto_consolidate \
+  --thinking_level high \
+  --host 127.0.0.1 --port 8000
+```
+
 ---
 
 ## 4. HTTP API Endpoints
 
 - `GET /health` — Server status, active window size, virtual context capacity, and memory bank counts.
-- `POST /v1/chat/completions` — OpenAI-compatible chat completions (streaming & non-streaming, tool calls, `session_id`, `consolidate`, `use_shelf_bank`, `use_reasoning_bank`).
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions (streaming & non-streaming, tool calls, `session_id`, `consolidate`, `use_shelf_bank`, `use_reasoning_bank`, `include_global`).
 - `POST /v1/completions` — OpenAI-compatible raw text completions.
 - `POST /v1/memory/ingest` — Ingest documents or text directly into `ExternalShelfBank`.
+- `POST /v1/memory/query` — Query `ExternalShelfBank` for matching shelves (`query`, optional `session_id`, `top_k`, `include_global`).
 - `POST /v1/memory/verify` — Record a `+1` verified strategy or `-1` pitfall/correction into `ReasoningBank`.
 - `POST /v1/memory/save` — Persist `ExternalShelfBank`, `ReasoningBank`, and `SelfModifyingWeights` to disk.
 
@@ -174,10 +215,12 @@ python -u shelf_graft_nanbeige/serve_cpp.py \
 
 ```
 .
-├── external_shelf_store.py        # Host-RAM / mmap ExternalShelfBank + Bounded KV Shelf Store
-├── hierarchical_memory.py         # Multi-horizon unitary holographic & cross-attentive memory
-├── launch_nanbeige_server.bat     # Windows launcher for Nanbeige4.3-3B
-├── launch_minicpm5_server.bat     # Windows launcher for MiniCPM5-15B-A2.5B
+├── external_shelf_store.py              # Host-RAM / mmap ExternalShelfBank + Bounded KV Shelf Store
+├── hierarchical_memory.py               # Multi-horizon unitary holographic & cross-attentive memory
+├── launch_nanbeige_server.bat           # Windows launcher for Nanbeige4.3-3B
+├── launch_minicpm5_server.bat           # Windows launcher for MiniCPM5-15B-A2.5B
+├── launch_qwen4_server.bat              # Windows launcher for Qwen4-35B-A3B (thinking high)
+├── launch_qwen4_server_no_thinking.bat  # Windows launcher for Qwen4-35B-A3B (thinking off)
 ├── shelf_graft_nanbeige/          # Nanbeige / general HF + GGUF Shelf Graft server, trainer & benchmarks
 │   ├── serve_cpp.py               # High-speed C++/CUDA GGUF server
 │   ├── serve.py                   # Pure PyTorch HuggingFace server

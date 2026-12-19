@@ -506,6 +506,53 @@ class IncrementalKVOrchestrationTests(unittest.TestCase):
         self.assertIsNone(store.get(s_a1))
         self.assertIsNotNone(store.get(s_b1))
 
+    def test_query_block_keys_include_global_filtering(self):
+        bank = ExternalShelfBank(
+            max_shelves=16,
+            d_key=64,
+            chunk_size=64,
+            key_quant="none",
+            token_dtype="int32",
+            n_layer=2,
+            n_head_kv=2,
+            d_head_k=4,
+            block_key_quant="float16",
+        )
+        toks = torch.arange(100, 164, dtype=torch.long).unsqueeze(0)
+        keys = compute_chunk_landmarks(toks, vocab_size=32000, d_key=64)
+
+        s_global = bank.add_shelves(keys, toks, session_id="", chunk_group_id=0)
+        s_a = bank.add_shelves(keys, toks, session_id="sess_A", chunk_group_id=1)
+        s_b = bank.add_shelves(keys, toks, session_id="sess_B", chunk_group_id=1)
+
+        k_global = torch.full((2, 2, 4), 10.0)
+        k_a = torch.full((2, 2, 4), 5.0)
+        k_b = torch.full((2, 2, 4), 20.0)
+        bank.write_block_keys(s_global, k_global, k_global)
+        bank.write_block_keys(s_a, k_a, k_a)
+        bank.write_block_keys(s_b, k_b, k_b)
+
+        q = torch.ones((2, 2, 4), dtype=torch.float32)
+
+        # Default (include_global=False): only sess_A
+        res_a_default = bank.query_block_keys(q, top_k=10, session_id="sess_A")
+        self.assertEqual([sid for sid, _ in res_a_default], [s_a])
+
+        res_a_no_global = bank.query_block_keys(q, top_k=10, session_id="sess_A", include_global=False)
+        self.assertEqual([sid for sid, _ in res_a_no_global], [s_a])
+
+        # include_global=True: sess_A + global "", excluding sess_B
+        res_a_with_global = bank.query_block_keys(q, top_k=10, session_id="sess_A", include_global=True)
+        self.assertEqual([sid for sid, _ in res_a_with_global], [s_global, s_a])
+
+        # sess_B with include_global=False: only sess_B
+        res_b_no_global = bank.query_block_keys(q, top_k=10, session_id="sess_B", include_global=False)
+        self.assertEqual([sid for sid, _ in res_b_no_global], [s_b])
+
+        # session_id=None: all shelves
+        res_all = bank.query_block_keys(q, top_k=10, session_id=None)
+        self.assertEqual([sid for sid, _ in res_all], [s_b, s_global, s_a])
+
     def test_coarse_block_eviction_stores_orig_p0_equal_to_evict_p0(self):
         engine = _make_orchestration_engine(
             chunk_size=64, kv_recall_band=0, kv_evict_block=192
@@ -751,6 +798,134 @@ class IncrementalKVOrchestrationTests(unittest.TestCase):
         sessions_found = {m["session_id"] for m in res_glob["matches"]}
         self.assertEqual(sessions_found, {"sess-a", "sess-b"})
         self.assertIn("other_session_fact", res_glob["summary_text"])
+
+    def test_external_shelf_bank_include_global_mask_and_search_isolation(self):
+        bank = ExternalShelfBank(
+            max_shelves=32, d_key=64, chunk_size=64, key_quant="none", token_dtype="int32"
+        )
+
+        # Global shelf (""), sess_A shelf, and sess_B shelf with identical tokens so search ranking
+        # depends solely on session_id + include_global filtering.
+        shared_toks = torch.arange(5000, 5064, dtype=torch.long).unsqueeze(0)
+        shared_key = compute_chunk_landmarks(shared_toks, vocab_size=32000, d_key=64)
+
+        s_global = bank.add_shelves(shared_key, shared_toks, session_id="", chunk_group_id=0)
+        s_a = bank.add_shelves(shared_key, shared_toks, session_id="sess_A", chunk_group_id=1)
+        s_b = bank.add_shelves(shared_key, shared_toks, session_id="sess_B", chunk_group_id=2)
+
+        # get_session_mask checks
+        self.assertEqual(
+            bank.get_session_mask("sess_A", include_global=False).tolist(),
+            [False, True, False],
+        )
+        self.assertEqual(
+            bank.get_session_mask("sess_A", include_global=True).tolist(),
+            [True, True, False],
+        )
+
+        # search checks
+        q = shared_key.unsqueeze(1)  # [1, 1, 64]
+        _, idx_iso, _ = bank.search(
+            q, top_k=4, gpu_chunk_transfer=False, session_id="sess_A", include_global=False
+        )
+        found_iso = [int(i) for i in idx_iso[0, 0].tolist()]
+        self.assertEqual(found_iso, [s_a])
+
+        _, idx_glob, _ = bank.search(
+            q, top_k=4, gpu_chunk_transfer=False, session_id="sess_A", include_global=True
+        )
+        found_glob = set(int(i) for i in idx_glob[0, 0].tolist())
+        self.assertEqual(found_glob, {s_global, s_a})
+        self.assertNotIn(s_b, found_glob)
+
+    def test_empty_state_prepare_kv_global_shelf_injection_text_fallback_order(self):
+        engine = _make_orchestration_engine(chunk_size=64, kv_recall_band=256)
+        ctx_ptr = engine.llm.ctx
+
+        # Round-trip tokenize/detokenize so _select_recall_shelves and _split_stable_and_ephemeral
+        # operate on real token IDs without collapsing them.
+        def _tok(text_bytes: bytes, add_bos: bool = False, special: bool = False):
+            if text_bytes == b"<|im_end|>":
+                return [_MockLlama.IM_END_ID]
+            if text_bytes in (b"<|im_start|>user", b"<|im_start|>assistant"):
+                return []
+            txt = text_bytes.decode("utf-8", errors="ignore")
+            out = [int(w[1:]) for w in txt.split() if w.startswith("t") and w[1:].isdigit()]
+            return out
+
+        def _detok(toks):
+            if 8800 in toks:
+                parts = []
+                for t in toks:
+                    if int(t) == 8800:
+                        parts.append("[Ephemeral Turn Context]")
+                    else:
+                        parts.append(f"t{int(t)}")
+                return " ".join(parts).encode("utf-8")
+            return " ".join(f"t{int(t)}" for t in toks).encode("utf-8")
+
+        engine.llm.tokenize = _tok
+        engine.llm.detokenize = _detok
+
+        # Populate ExternalShelfBank with a global shelf ("") matching stable_history,
+        # and no KVShelfStore blob (forcing text-prefill fallback). Also add a shelf
+        # in "other_sess" with identical tokens to verify it is NOT injected.
+        global_toks = torch.arange(5000, 5064, dtype=torch.long).unsqueeze(0)
+        global_key = compute_chunk_landmarks(global_toks, vocab_size=32000, d_key=64)
+        sid_global = engine.shelf_bank.add_shelves(global_key, global_toks, session_id="", chunk_group_id=0)
+        sid_other = engine.shelf_bank.add_shelves(global_key, global_toks, session_id="other_sess", chunk_group_id=1)
+
+        pinned_sys = [100] * 128
+        pinned_sys[32] = _MockLlama.IM_END_ID
+        pinned_sys[127] = _MockLlama.IM_END_ID
+        stable_history = list(range(5000, 5064))
+        ephemeral_tail = [8800, 8801, 8802]
+        full_toks = pinned_sys + stable_history + ephemeral_tail
+
+        # Arm B: use_shelf_bank=True, include_global=True on empty ActiveKVState
+        kv_state = ActiveKVState(session_id="fresh_sess")
+        engine._prepare_kv_for_prompt(
+            ctx_ptr,
+            kv_state,
+            full_toks,
+            max_keep=1024,
+            use_shelf_bank=True,
+            include_global=True,
+        )
+
+        self.assertGreater(kv_state.recall_len, 0)
+        self.assertEqual(kv_state.recall_len, 64)
+        self.assertGreaterEqual(kv_state.last_text_fallbacks, 1)
+        self.assertEqual(kv_state.last_kv_hits, 0)
+        self.assertIn(sid_global, kv_state.recall_shelf_ids)
+        self.assertNotIn(sid_other, kv_state.recall_shelf_ids)
+
+        # Verify strict positional decode order: sys_and_hist -> recall_band -> ephemeral_tail
+        self.assertEqual(len(engine.kv_lib.decode_calls), 3)
+        call_sys_hist, call_recall, call_eph = engine.kv_lib.decode_calls
+        self.assertEqual(call_sys_hist[0], pinned_sys + stable_history)
+        self.assertEqual(call_sys_hist[1], 0)
+        self.assertEqual(call_recall[0], list(range(5000, 5064)))
+        self.assertEqual(call_recall[1], len(pinned_sys) + len(stable_history))
+        self.assertEqual(call_eph[0], ephemeral_tail)
+        self.assertEqual(call_eph[1], len(pinned_sys) + len(stable_history) + 64)
+
+        # Control: use_shelf_bank=False on empty ActiveKVState
+        engine.kv_lib.decode_calls.clear()
+        kv_state_ctrl = ActiveKVState(session_id="fresh_sess_ctrl")
+        engine._prepare_kv_for_prompt(
+            ctx_ptr,
+            kv_state_ctrl,
+            full_toks,
+            max_keep=1024,
+            use_shelf_bank=False,
+            include_global=True,
+        )
+        self.assertEqual(kv_state_ctrl.recall_len, 0)
+        self.assertEqual(kv_state_ctrl.recall_shelf_ids, [])
+        self.assertEqual(len(engine.kv_lib.decode_calls), 2)
+        self.assertEqual(engine.kv_lib.decode_calls[0][1], 0)
+        self.assertEqual(engine.kv_lib.decode_calls[1][1], len(pinned_sys) + len(stable_history))
 
 
 class BlockKeyRoutingTests(unittest.TestCase):

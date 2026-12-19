@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-set CUDA_VISIBLE_DEVICES=0
+set CUDA_VISIBLE_DEVICES=0,1
 if not defined PYTHON_EXE set PYTHON_EXE=python
 if not defined GGUF_PATH set GGUF_PATH=models\Nanbeige4.3-3B-Q6_K.gguf
 
@@ -13,7 +13,10 @@ echo [*] Launching Shelf-Grafted Nanbeige4.3-3B server (thinking enabled) on htt
   --reasoning_bank checkpoints_nanbeige\reasoning_bank.pt ^
   --self_weights checkpoints_nanbeige\self_modified_weights.pt ^
   --served_model_name "Nanbeige/Nanbeige4.3-3B" ^
-  --max_active_tokens 32768 ^
+  --max_active_tokens 131072 ^
+  --kv_type q8_0 ^
+  --tensor_split 0.62,0.38 ^
+  --device cpu ^
   --max_shelves 131072 ^
   --max_kv_ram_mb 16384 ^
   --kv_paging_mode kv ^
